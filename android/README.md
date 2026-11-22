@@ -119,6 +119,17 @@ the session is waiting for. On Android 16+ (API 36) it asks to be promoted to a
 `POST_PROMOTED_NOTIFICATIONS`; that path is untested, as our phone runs Android 14,
 where it is an ordinary ongoing notification.
 
+## Widget
+
+**My car** (`CarWidget.kt`, layouts `res/layout/widget_car*.xml`) is a resizable home
+screen widget: at 2×2 fuel, range and what the car is doing (parked with the street
+and how long ago, driving, trip paused); wider, also the odometer, this week's distance
+and buttons into the fuel and distance statistics, the trips, and the parking place in
+a map app (the last trip while driving). `WidgetFeed` keeps the car's state in its own
+preferences, so the widget draws without the session running, and redraws at once when
+it changes in kind, otherwise at most once a minute while driving; the system redraws it
+every 30 minutes for the "2 h ago" texts. Built, not yet run on a phone.
+
 ## The PIN
 
 The PIN is kept in the app's preferences encrypted with AES-GCM under a key in the

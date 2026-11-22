@@ -13,6 +13,7 @@ import com.openplug.core.JournalTotals
 import com.openplug.core.LastReading
 import com.openplug.core.ParkedAt
 import com.openplug.core.RoutePoint
+import com.openplug.core.TripSample
 import com.openplug.core.Reading
 import com.openplug.core.RecordingException
 import com.openplug.core.RefuelRecord
@@ -403,6 +404,9 @@ object Session {
     /** The route of the trip that started at [startMs]; empty if none was recorded. */
     fun route(startMs: ULong): List<RoutePoint> = trips?.track(startMs) ?: emptyList()
 
+    /** The trip's value series (speed, engine, temperatures, short-term consumption). */
+    fun samples(startMs: ULong): List<TripSample> = trips?.samples(startMs) ?: emptyList()
+
     /** A position fix from the phone, while the car is connected. */
     internal fun onPosition(lat: Double, lon: Double) {
         trips?.onPosition(lat, lon, now())
@@ -473,6 +477,7 @@ object Session {
             } finally {
                 _erasures.value += 1
                 _erasing.value = false
+                WidgetFeed.update(app)
             }
         }, "openplug-erase").start()
     }

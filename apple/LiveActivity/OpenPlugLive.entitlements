@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- The first group, the target's own, stays the default for new items (the label
+	     PIN stays the app's own); the second is shared with the widgets. -->
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(AppIdentifierPrefix)org.openplug.app.live</string>
+		<string>$(AppIdentifierPrefix)org.openplug.shared</string>
+	</array>
+</dict>
+</plist>

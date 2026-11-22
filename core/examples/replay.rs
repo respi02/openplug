@@ -52,7 +52,7 @@ fn describe(t: &Trip) -> String {
     if let Some(f) = t.fuel_used_l.filter(|&f| f > 0.0) {
         s += &format!(", {f:.2} l");
     }
-    if let Some(c) = t.consumption_l_per_100km() {
+    if let Some(c) = t.consumption_l_per_100km(None) {
         s += &format!(" ({c:.1} l/100 km)");
     }
     if let Some(o) = t.end_odometer_km {

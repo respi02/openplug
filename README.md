@@ -79,14 +79,18 @@ and in the simulator — **not yet on a real drive**.
 Both apps have the same three tabs.
 
 - **Car** — while connected: speed, engine speed and the trip in progress, fuel and
-  range, odometer, temperatures, battery. While the car is away: its **last known
+  range, odometer, temperatures, battery. The fuel and odometer tiles open
+  **statistics**: consumption trip by trip, fuel used, refuels; distance this week,
+  month and year and day by day. While the car is away: its **last known
   state** with the time it was seen, the last trip, the time and distance since the
   last service, and (with routes on) where it is **parked**, on a map. With the tank
   size set, a fuel gauge; with the service interval set, a countdown to the next
   service and a **reminder** 1000 km or 30 days before it.
 - **Trips** — a **trip log** kept by the phone: a summary for the last 7 days, the
   month or the year; trips by day with **refuels** in between; a trip's detail with its
-  numbers and, with routes on, its **route on a map** and the speed along it. Trips
+  numbers, **charts of speed, engine speed, temperatures and short-term consumption**
+  along it (one sample every 10 s, kept with the trip) and, with routes on, its **route
+  on a map**. Trips
   can be filed as **business or private** with a note, or deleted; with addresses on,
   each shows where it started and ended.
 - **Settings** — the dongle and its PIN, the car (tank size, service interval),
@@ -101,6 +105,13 @@ Around that:
   the app, after a reboot — and records the drive.
 - **The trip in progress at a glance**: a Live Activity on iOS (lock screen, Dynamic
   Island), a live notification on Android (a Live Update on Android 16+).
+- **Widgets**: the car on the home screen — fuel, range, whether it is parked (and
+  where), driving or paused, the odometer — with buttons into the fuel and distance
+  statistics, the trips and the parking place. Lock screen widgets on iOS too.
+- **Apple Watch** (watchOS 10+): the car, the trip in progress or the last one, where
+  it is parked (map) and the latest trips, as the iPhone sends them; complications for
+  the watch faces — the fuel gauge (circle, corner), fuel, range and status in the
+  Modular faces' large slot, one line.
 - **Routes are opt-in.** The phone's position is taken only while the car is connected,
   stays on the device, and is never written to value recordings. **Addresses** are a
   second opt-in: they send the trip ends and the parking place to a geocoder (Apple

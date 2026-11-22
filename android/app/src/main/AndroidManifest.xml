@@ -40,9 +40,11 @@
         android:icon="@mipmap/ic_launcher"
         android:roundIcon="@mipmap/ic_launcher"
         android:theme="@android:style/Theme.DeviceDefault.NoActionBar">
+        <!-- singleTop: a widget's button brings the open app to the screen it asks for -->
         <activity
             android:name=".MainActivity"
-            android:exported="true">
+            android:exported="true"
+            android:launchMode="singleTop">
             <intent-filter>
                 <action android:name="android.intent.action.MAIN" />
                 <category android:name="android.intent.category.LAUNCHER" />
@@ -52,6 +54,17 @@
             android:name=".DongleService"
             android:exported="false"
             android:foregroundServiceType="connectedDevice" />
+        <!-- the car on the home screen -->
+        <receiver
+            android:name=".CarWidget"
+            android:exported="false">
+            <intent-filter>
+                <action android:name="android.appwidget.action.APPWIDGET_UPDATE" />
+            </intent-filter>
+            <meta-data
+                android:name="android.appwidget.provider"
+                android:resource="@xml/car_widget_info" />
+        </receiver>
         <receiver
             android:name=".PresenceReceiver"
             android:exported="false" />

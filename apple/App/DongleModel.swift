@@ -140,9 +140,13 @@ final class DongleModel: ObservableObject {
         DongleCentral.shared.activate() // so iOS can restore its connections
         #endif
         Keychain.upgradeAccessibility()
+        #if os(iOS)
+        WatchLink.shared.start()
+        #endif
         setUpLocation()
         openJournal(demo: false)
         resumeIfWanted()
+        syncLiveActivity()
     }
 
     // MARK: the wanted session, kept across launches
@@ -241,9 +245,12 @@ final class DongleModel: ObservableObject {
     /// Whether a PIN has been entered (the app is set up).
     var hasPin: Bool { !(Keychain.pin ?? "").isEmpty }
 
-    /// The trip in progress on the lock screen and in the Dynamic Island (iOS).
+    /// The trip in progress on the lock screen and in the Dynamic Island, and the
+    /// car's state in the widgets and on the watch (iOS).
     private func syncLiveActivity() {
         #if os(iOS)
+        WidgetFeed.shared.update(from: self)
+        WatchLink.shared.update(from: self)
         var connected = false
         if case .connected = state { connected = true }
         let speed = readings.first { $0.url == 0x020000 && $0.available }.map { Double($0.value) }
@@ -259,6 +266,7 @@ final class DongleModel: ObservableObject {
     @Published var recordsRoutes = UserDefaults.standard.bool(forKey: "recordRoutes") {
         didSet {
             UserDefaults.standard.set(recordsRoutes, forKey: "recordRoutes")
+            syncLiveActivity() // the widgets show where the car is parked only with routes on
             if recordsRoutes && !location.isAuthorized { location.requestPermission() }
             syncLocation()
         }
@@ -293,6 +301,9 @@ final class DongleModel: ObservableObject {
 
     /// The route of a trip; empty if none was recorded.
     func route(of trip: TripRecord) -> [RoutePoint] { trips?.track(startMs: trip.startMs) ?? [] }
+
+    /// The trip's value series (speed, engine, temperatures, short-term consumption).
+    func samples(of trip: TripRecord) -> [TripSample] { trips?.samples(startMs: trip.startMs) ?? [] }
 
     // MARK: editing the log
 

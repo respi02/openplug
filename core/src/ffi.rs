@@ -166,7 +166,7 @@ fn elements(readings: &[Reading]) -> Vec<dongle::DataElement> {
 
 // ---- trip and refuel journal ----
 
-use crate::journal::{CarProfile, Journal, Refuel, ServiceStatus, Totals, Trip, TripKind};
+use crate::journal::{CarProfile, Journal, Refuel, Sample, ServiceStatus, Span, Totals, Trip, TripKind};
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 #[uniffi(flat_error)]
@@ -198,6 +198,64 @@ pub struct TripRecord {
     /// Addresses the app looked up for the start and end.
     pub start_address: Option<String>,
     pub end_address: Option<String>,
+    /// Engine speed while the engine ran, and the temperatures, over the trip; absent
+    /// when the car did not report them or the trip predates these statistics.
+    pub rpm: Option<ValueSpan>,
+    pub coolant_c: Option<ValueSpan>,
+    pub oil_c: Option<ValueSpan>,
+    pub outside_c: Option<ValueSpan>,
+}
+
+/// The lowest, highest and mean value of something over a trip.
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
+pub struct ValueSpan {
+    pub min: f32,
+    pub max: f32,
+    pub mean: f32,
+}
+
+impl From<Span> for ValueSpan {
+    fn from(s: Span) -> Self {
+        Self { min: s.min, max: s.max, mean: s.mean }
+    }
+}
+
+/// One point of a trip's value series (the means over about ten seconds).
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
+pub struct TripSample {
+    pub time_ms: u64,
+    /// How far into the trip.
+    pub distance_km: f64,
+    pub speed_kmh: Option<f32>,
+    pub rpm: Option<f32>,
+    pub coolant_c: Option<f32>,
+    pub oil_c: Option<f32>,
+    pub outside_c: Option<f32>,
+    pub fuel_l: Option<f32>,
+    /// Short-term consumption here, l/100 km; see
+    /// [`crate::journal::short_term_consumption`].
+    pub consumption_l_per_100km: Option<f64>,
+}
+
+impl TripSample {
+    fn series(samples: &[Sample], fuel_per_air: Option<f64>) -> Vec<Self> {
+        let consumption = crate::journal::short_term_consumption(samples, fuel_per_air);
+        samples
+            .iter()
+            .zip(consumption)
+            .map(|(s, c)| Self {
+                time_ms: s.time_ms,
+                distance_km: s.distance_km,
+                speed_kmh: s.speed_kmh,
+                rpm: s.rpm,
+                coolant_c: s.coolant_c,
+                oil_c: s.oil_c,
+                outside_c: s.outside_c,
+                fuel_l: s.fuel_l,
+                consumption_l_per_100km: c,
+            })
+            .collect()
+    }
 }
 
 /// Facts about the car entered by the driver. Absent values are not set.
@@ -261,11 +319,13 @@ pub struct ParkedAt {
     pub time_ms: u64,
 }
 
-impl From<Trip> for TripRecord {
-    fn from(t: Trip) -> Self {
+impl TripRecord {
+    /// `fuel_per_air` as for [`Trip::fuel_l`].
+    fn new(t: Trip, fuel_per_air: Option<f64>) -> Self {
         Self {
             avg_speed_kmh: t.avg_speed_kmh(),
-            consumption_l_per_100km: t.consumption_l_per_100km(),
+            consumption_l_per_100km: t.consumption_l_per_100km(fuel_per_air),
+            fuel_used_l: t.fuel_l(fuel_per_air),
             start_ms: t.start_ms,
             end_ms: t.end_ms,
             distance_km: t.distance_km,
@@ -273,13 +333,16 @@ impl From<Trip> for TripRecord {
             max_speed_kmh: t.max_speed_kmh,
             max_rpm: t.max_rpm,
             end_odometer_km: t.end_odometer_km,
-            fuel_used_l: t.fuel_used_l,
             start: t.start_pos.map(GeoPoint::from),
             end: t.end_pos.map(GeoPoint::from),
             kind: t.kind,
             note: t.note,
             start_address: t.start_address,
             end_address: t.end_address,
+            rpm: t.stats.rpm.map(ValueSpan::from),
+            coolant_c: t.stats.coolant_c.map(ValueSpan::from),
+            oil_c: t.stats.oil_c.map(ValueSpan::from),
+            outside_c: t.stats.outside_c.map(ValueSpan::from),
         }
     }
 }
@@ -364,17 +427,22 @@ impl TripJournal {
 
     /// Finishes a paused trip whose grace period has passed; returns it if so.
     pub fn tick(&self, now_ms: u64) -> Option<TripRecord> {
-        self.inner.lock().unwrap().tick(now_ms).map(TripRecord::from)
+        let mut j = self.inner.lock().unwrap();
+        let trip = j.tick(now_ms)?;
+        Some(TripRecord::new(trip, j.fuel_per_air()))
     }
 
     /// Finished trips, newest first.
     pub fn trips(&self) -> Vec<TripRecord> {
-        self.inner.lock().unwrap().trips().iter().rev().cloned().map(TripRecord::from).collect()
+        let j = self.inner.lock().unwrap();
+        let k = j.fuel_per_air();
+        j.trips().iter().rev().map(|t| TripRecord::new(t.clone(), k)).collect()
     }
 
     /// The trip in progress (running or paused), if any.
     pub fn active_trip(&self) -> Option<TripRecord> {
-        self.inner.lock().unwrap().active_trip().map(TripRecord::from)
+        let j = self.inner.lock().unwrap();
+        j.active_trip().map(|t| TripRecord::new(t, j.fuel_per_air()))
     }
 
     /// Detected refuels, newest first.
@@ -423,6 +491,13 @@ impl TripJournal {
             .into_iter()
             .map(|p| RoutePoint { time_ms: p.0, lat: p.1, lon: p.2, speed_kmh: p.3 })
             .collect()
+    }
+
+    /// The value series of the trip that started at `start_ms`, with the short-term
+    /// consumption along it; empty for trips recorded before series were kept.
+    pub fn samples(&self, start_ms: u64) -> Vec<TripSample> {
+        let j = self.inner.lock().unwrap();
+        TripSample::series(&j.samples(start_ms), j.fuel_per_air())
     }
 
     /// Where the car was when the link last dropped.

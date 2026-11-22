@@ -12,10 +12,14 @@
 //!   [`TRIP_FINISH_AFTER_MS`]; otherwise it is **finished** at the moment it paused.
 //! - A **refuel** is recorded when the first fuel reading of a new connection is more
 //!   than [`REFUEL_MIN_LITRES`] above the last one seen.
+//! - While a trip runs, the values that describe the drive (speed, engine speed,
+//!   temperatures, fuel) are kept as a **series**, one [`Sample`] per
+//!   [`SAMPLE_EVERY_MS`], and summed up as the trip's [`TripStats`].
 //!
 //! Time is supplied by the caller (milliseconds since the Unix epoch), which keeps the
 //! logic deterministic and testable. State is kept in one JSON file.
 
+use std::cell::Cell;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 
@@ -33,8 +37,12 @@ pub const START_SPEED_KMH: f32 = 3.0;
 pub const START_HOLD_MS: u64 = 3_000;
 /// Trips shorter than this are dropped (shuffling the car on a driveway).
 pub const MIN_TRIP_KM: f64 = 0.05;
-/// Longest gap between two speed samples that still counts as continuous driving.
+/// Two speed readings at most this far apart are joined by a straight line.
 const MAX_SAMPLE_GAP_MS: u64 = 10_000;
+/// The car reports a value only when it changes (at a steady speed, nothing comes for
+/// a minute or more), so after a longer gap the speed has stayed at the last reading;
+/// held for at most this long, beyond which the readings are taken to have been lost.
+const MAX_HOLD_MS: u64 = 5 * 60 * 1000;
 /// Route points are at least this far apart in time and distance.
 pub const TRACK_MIN_INTERVAL_MS: u64 = 2_000;
 pub const TRACK_MIN_DISTANCE_M: f64 = 10.0;
@@ -42,11 +50,31 @@ pub const TRACK_MIN_DISTANCE_M: f64 = 10.0;
 const PARKED_FIX_MAX_AGE_MS: u64 = 120_000;
 /// How often an active trip is written to disk.
 const SAVE_EVERY_MS: u64 = 60_000;
+/// A trip's value series holds one sample (the means of the values read) per this long.
+pub const SAMPLE_EVERY_MS: u64 = 10_000;
+/// Short-term consumption from the tank level looks back this far along the road...
+pub const SHORT_TERM_WINDOW_KM: f64 = 5.0;
+/// ...and needs at least this much of it.
+pub const SHORT_TERM_MIN_KM: f64 = 2.0;
+/// Short-term consumption from the intake air looks back this far along the road...
+pub const AIR_WINDOW_KM: f64 = 1.0;
+/// ...and needs at least this much of it.
+pub const AIR_MIN_KM: f64 = 0.3;
+/// The fuel per kg of air is learnt from this many of the latest trips...
+pub const FUEL_PER_AIR_TRIPS: usize = 40;
+/// ...once the tank level has been seen to fall by this much over them.
+pub const FUEL_PER_AIR_MIN_LITRES: f64 = 3.0;
 
 const URL_SPEED: u32 = 0x0002_0000;
 const URL_FUEL_L: u32 = 0x0002_0002;
 const URL_ODOMETER: u32 = 0x0002_0004;
+const URL_OUTSIDE: u32 = 0x0002_0006;
+const URL_FUEL_RATE: u32 = 0x0002_0009;
+const URL_OIL_DASH: u32 = 0x0002_0030;
 const URL_RPM: u32 = 0x0004_0000;
+const URL_COOLANT: u32 = 0x0004_0001;
+const URL_AIR_MASS: u32 = 0x0004_000e;
+const URL_OIL: u32 = 0x0004_000f;
 const URL_DAYS_SINCE_SERVICE: u32 = 0x0007_0009;
 const URL_KM_SINCE_SERVICE: u32 = 0x0007_0012;
 const DAY_MS: u64 = 86_400_000;
@@ -144,6 +172,238 @@ impl ServiceStatus {
     }
 }
 
+/// The lowest, highest and mean value of something over a trip.
+#[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
+pub struct Span {
+    pub min: f32,
+    pub max: f32,
+    pub mean: f32,
+}
+
+/// What the engine and the weather did during a trip; a value is absent when the car
+/// did not report it (or the trip predates these statistics).
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct TripStats {
+    /// Engine speed while the engine ran (readings of 0 rpm are left out).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rpm: Option<Span>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub coolant_c: Option<Span>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub oil_c: Option<Span>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub outside_c: Option<Span>,
+}
+
+impl TripStats {
+    fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+/// One point of a trip's value series: the means of the values read over
+/// [`SAMPLE_EVERY_MS`]. Short keys keep the series files small.
+#[derive(Debug, Clone, Copy, PartialEq, Default, Serialize, Deserialize)]
+pub struct Sample {
+    /// When the sample closed.
+    #[serde(rename = "t")]
+    pub time_ms: u64,
+    /// How far into the trip.
+    #[serde(rename = "d")]
+    pub distance_km: f64,
+    #[serde(rename = "v", default, skip_serializing_if = "Option::is_none")]
+    pub speed_kmh: Option<f32>,
+    #[serde(rename = "n", default, skip_serializing_if = "Option::is_none")]
+    pub rpm: Option<f32>,
+    #[serde(rename = "c", default, skip_serializing_if = "Option::is_none")]
+    pub coolant_c: Option<f32>,
+    #[serde(rename = "o", default, skip_serializing_if = "Option::is_none")]
+    pub oil_c: Option<f32>,
+    #[serde(rename = "a", default, skip_serializing_if = "Option::is_none")]
+    pub outside_c: Option<f32>,
+    /// Fuel in the tank.
+    #[serde(rename = "f", default, skip_serializing_if = "Option::is_none")]
+    pub fuel_l: Option<f32>,
+    /// The car's own fuel rate, where it reports one (ours does not).
+    #[serde(rename = "r", default, skip_serializing_if = "Option::is_none")]
+    pub fuel_rate_lph: Option<f32>,
+    /// Intake air mass flow; kept for a later fuel estimate (petrol engines only).
+    #[serde(rename = "m", default, skip_serializing_if = "Option::is_none")]
+    pub air_mass_gs: Option<f32>,
+}
+
+/// Intake air in each sample's stretch of time, kg; `None` if the car reported no air
+/// mass at all. A sample without a reading keeps the last flow (the car reports a
+/// value only when it changes), and none once the engine stops.
+pub fn intake_air_kg(samples: &[Sample]) -> Option<Vec<f64>> {
+    if samples.iter().all(|s| s.air_mass_gs.is_none()) {
+        return None;
+    }
+    let mut flow = 0.0f64;
+    let mut prev_ms: Option<u64> = None;
+    Some(
+        samples
+            .iter()
+            .map(|s| {
+                flow = match (s.air_mass_gs, s.rpm) {
+                    (Some(m), _) => m as f64,
+                    (None, Some(rpm)) if rpm <= 0.0 => 0.0, // the engine stopped
+                    (None, _) => flow,                       // unchanged
+                };
+                let ms = prev_ms.map_or(SAMPLE_EVERY_MS, |p| s.time_ms.saturating_sub(p).min(SAMPLE_EVERY_MS));
+                prev_ms = Some(s.time_ms);
+                flow * ms as f64 / 1e6
+            })
+            .collect(),
+    )
+}
+
+/// Short-term consumption in l/100 km at each sample of a trip's series, by the best
+/// source there is:
+/// - the car's own fuel rate, where it reports one;
+/// - the intake air over the last [`AIR_WINDOW_KM`], times the car's learnt
+///   `fuel_per_air` (litres per kg, see [`Journal::fuel_per_air`]) — the tank level
+///   alone is too coarse: many cars report it only now and then (ours mostly while
+///   standing), in 0.1 l steps that also rise while the fuel settles;
+/// - for a car with no air readings, how the tank level fell over the last
+///   [`SHORT_TERM_WINDOW_KM`] (a least-squares slope).
+///
+/// `None` until enough road has passed, while the car stands (with a fuel rate), and
+/// for a car that reports the air mass while its fuel-per-air is not known yet.
+pub fn short_term_consumption(samples: &[Sample], fuel_per_air: Option<f64>) -> Vec<Option<f64>> {
+    if let Some(air) = intake_air_kg(samples) {
+        return samples
+            .iter()
+            .enumerate()
+            .map(|(i, s)| match s.fuel_rate_lph {
+                Some(rate) => rate_per_100km(rate, s.speed_kmh),
+                None => air_window(samples, &air, i, fuel_per_air?),
+            })
+            .collect();
+    }
+    let mut out = Vec::with_capacity(samples.len());
+    let mut from = 0;
+    for (i, s) in samples.iter().enumerate() {
+        if let Some(rate) = s.fuel_rate_lph {
+            out.push(rate_per_100km(rate, s.speed_kmh));
+            continue;
+        }
+        while s.distance_km - samples[from].distance_km > SHORT_TERM_WINDOW_KM {
+            from += 1;
+        }
+        let window: Vec<(f64, f64)> =
+            samples[from..=i].iter().filter_map(|w| w.fuel_l.map(|f| (w.distance_km, f as f64))).collect();
+        out.push(level_slope(&window));
+    }
+    out
+}
+
+fn rate_per_100km(rate_lph: f32, speed_kmh: Option<f32>) -> Option<f64> {
+    let speed = speed_kmh.unwrap_or(0.0);
+    (speed >= 5.0).then(|| rate_lph as f64 / speed as f64 * 100.0)
+}
+
+/// The fuel burnt over the road behind sample `i` (up to [`AIR_WINDOW_KM`] of it, the
+/// time standing on it included) per 100 km of that road.
+fn air_window(samples: &[Sample], air: &[f64], i: usize, fuel_per_air: f64) -> Option<f64> {
+    let end = samples[i].distance_km;
+    let mut from = i;
+    while from > 0 && end - samples[from - 1].distance_km <= AIR_WINDOW_KM {
+        from -= 1;
+    }
+    // the road from the sample before the window (or the trip's start) to this one
+    let start = if from > 0 { samples[from - 1].distance_km } else { 0.0 };
+    let km = end - start;
+    (km >= AIR_MIN_KM).then(|| air[from..=i].iter().sum::<f64>() * fuel_per_air / km * 100.0)
+}
+
+/// How much fuel goes with each kg of intake air, from stretches of the series where
+/// the tank level was read at both ends: (litres the level fell, kg of air taken in).
+/// The ratio differs by engine (about 1.3 l per 14.7 kg for petrol, roughly half of
+/// that for diesel, which runs lean), so it is learnt rather than assumed.
+pub fn fuel_and_air(trips: &[Vec<Sample>]) -> (f64, f64) {
+    let (mut fuel, mut air) = (0.0, 0.0);
+    // the first and the latest reading of the current stretch: (level, air so far)
+    let mut first: Option<(f64, f64)> = None;
+    let mut last = (0.0, 0.0);
+    let mut close = |first: Option<(f64, f64)>, last: (f64, f64)| {
+        if let Some(f) = first {
+            fuel += f.0 - last.0;
+            air += last.1 - f.1;
+        }
+    };
+    let mut so_far = 0.0;
+    for samples in trips {
+        let Some(kg) = intake_air_kg(samples) else {
+            // the air of this trip is unknown: the stretch cannot go on through it
+            close(first.take(), last);
+            continue;
+        };
+        for (s, kg) in samples.iter().zip(kg) {
+            so_far += kg;
+            let Some(level) = s.fuel_l.map(f64::from) else { continue };
+            if first.is_some() && level - last.0 > REFUEL_MIN_LITRES {
+                close(first.take(), last); // refuelled
+            }
+            first.get_or_insert((level, so_far));
+            last = (level, so_far);
+        }
+    }
+    close(first, last);
+    (fuel, air)
+}
+
+/// Series recorded before the journal held a value over the gaps between the car's
+/// reports (it sends one only when it changes) have holes: samples without a speed,
+/// and a distance that stood still while the car drove on. This fills them — the speed
+/// from the reading before while the car was clearly moving (at least 10 km/h on both
+/// sides of the hole), and the road that speed covers — and returns the driving time
+/// added, ms. A series recorded since has no holes and stays as it is.
+pub fn fill_holes(samples: &mut [Sample]) -> u64 {
+    const MOVING_KMH: f32 = 10.0;
+    let (mut added_km, mut added_ms) = (0.0, 0u64);
+    for i in 1..samples.len() {
+        let before = samples[i - 1].speed_kmh;
+        if samples[i].speed_kmh.is_none() {
+            let after = samples[i + 1..].iter().find_map(|s| s.speed_kmh);
+            if before.is_some_and(|v| v >= MOVING_KMH) && after.is_some_and(|v| v >= MOVING_KMH) {
+                samples[i].speed_kmh = before;
+            }
+        }
+        let own_km = samples[i].distance_km;
+        let step = own_km - (samples[i - 1].distance_km - added_km);
+        let dt = samples[i].time_ms.saturating_sub(samples[i - 1].time_ms);
+        // a longer step: the trip was paused in between
+        if let Some(v) = samples[i].speed_kmh.filter(|&v| v >= MOVING_KMH && dt <= 3 * SAMPLE_EVERY_MS) {
+            let expected = v as f64 * dt as f64 / 3_600_000.0;
+            if step < 0.8 * expected {
+                added_km += expected - step;
+                added_ms += ((expected - step) / v as f64 * 3_600_000.0) as u64;
+            }
+        }
+        samples[i].distance_km = ((own_km + added_km) * 1000.0).round() / 1000.0;
+    }
+    added_ms
+}
+
+/// l/100 km from (distance, fuel level) points, or `None` if they cannot tell.
+fn level_slope(points: &[(f64, f64)]) -> Option<f64> {
+    let (first, last) = (points.first()?, points.last()?);
+    if points.len() < 3 || last.0 - first.0 < SHORT_TERM_MIN_KM {
+        return None;
+    }
+    // a rising level (fuel added) spoils the window
+    if points.windows(2).any(|w| w[1].1 - w[0].1 > REFUEL_MIN_LITRES) {
+        return None;
+    }
+    let n = points.len() as f64;
+    let mean_d = points.iter().map(|p| p.0).sum::<f64>() / n;
+    let mean_f = points.iter().map(|p| p.1).sum::<f64>() / n;
+    let cov: f64 = points.iter().map(|p| (p.0 - mean_d) * (p.1 - mean_f)).sum();
+    let var: f64 = points.iter().map(|p| (p.0 - mean_d).powi(2)).sum();
+    (var > 0.0).then(|| (-cov / var * 100.0).max(0.0))
+}
+
 /// One finished (or still running) drive.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Trip {
@@ -156,8 +416,11 @@ pub struct Trip {
     pub max_rpm: f32,
     pub end_odometer_km: Option<f64>,
     /// Fuel burnt, from the tank level; absent if the level was unknown or the car
-    /// was refuelled during the trip.
+    /// was refuelled during the trip. Coarse: see [`Trip::fuel_l`].
     pub fuel_used_l: Option<f64>,
+    /// Intake air over the trip, kg, for cars that report the air mass.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub air_kg: Option<f64>,
     /// Where the trip began and ended, when the phone's position was being recorded.
     #[serde(default)]
     pub start_pos: Option<Position>,
@@ -173,6 +436,8 @@ pub struct Trip {
     pub start_address: Option<String>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub end_address: Option<String>,
+    #[serde(default, skip_serializing_if = "TripStats::is_empty")]
+    pub stats: TripStats,
 }
 
 impl Trip {
@@ -180,9 +445,19 @@ impl Trip {
     pub fn avg_speed_kmh(&self) -> f64 {
         if self.moving_s == 0 { 0.0 } else { self.distance_km / (self.moving_s as f64 / 3600.0) }
     }
-    /// Average consumption in l/100 km, when both fuel and a meaningful distance are known.
-    pub fn consumption_l_per_100km(&self) -> Option<f64> {
-        let fuel = self.fuel_used_l?;
+    /// Fuel burnt: from the intake air where the car reports it and its fuel per kg
+    /// of air is known ([`Journal::fuel_per_air`]), otherwise from the tank level.
+    pub fn fuel_l(&self, fuel_per_air: Option<f64>) -> Option<f64> {
+        match (self.air_kg, fuel_per_air) {
+            (Some(air), Some(k)) => Some(air * k),
+            _ => self.fuel_used_l,
+        }
+    }
+
+    /// Average consumption in l/100 km, when both fuel and a meaningful distance are
+    /// known; `fuel_per_air` as for [`Trip::fuel_l`].
+    pub fn consumption_l_per_100km(&self, fuel_per_air: Option<f64>) -> Option<f64> {
+        let fuel = self.fuel_l(fuel_per_air)?;
         (self.distance_km >= 1.0 && fuel > 0.0).then(|| fuel / self.distance_km * 100.0)
     }
 }
@@ -203,9 +478,16 @@ pub struct Refuel {
 /// is out of reach.
 #[derive(Debug, Clone, Copy, PartialEq, Serialize, Deserialize)]
 pub struct LastValue {
+    /// Always finite. (A log written before non-finite values were refused may hold
+    /// `null` here, which is how JSON spells NaN; it reads as NaN and is dropped.)
+    #[serde(deserialize_with = "number_or_nan")]
     pub value: f32,
     pub precision: Option<u32>,
     pub time_ms: u64,
+}
+
+fn number_or_nan<'de, D: serde::Deserializer<'de>>(d: D) -> Result<f32, D::Error> {
+    Ok(Option::<f32>::deserialize(d)?.unwrap_or(f32::NAN))
 }
 
 /// Sums over all finished trips.
@@ -215,6 +497,63 @@ pub struct Totals {
     pub distance_km: f64,
     pub moving_s: u64,
     pub fuel_used_l: f64,
+}
+
+/// Running minimum, maximum and sum of a value.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+struct Acc {
+    min: f32,
+    max: f32,
+    sum: f64,
+    n: u32,
+}
+
+impl Acc {
+    fn add(&mut self, v: f32) {
+        if !v.is_finite() {
+            return;
+        }
+        if self.n == 0 {
+            (self.min, self.max) = (v, v);
+        } else {
+            self.min = self.min.min(v);
+            self.max = self.max.max(v);
+        }
+        self.sum += v as f64;
+        self.n += 1;
+    }
+
+    fn mean(&self) -> Option<f32> {
+        (self.n > 0).then(|| (self.sum / self.n as f64) as f32)
+    }
+
+    fn span(&self) -> Option<Span> {
+        Some(Span { min: self.min, max: self.max, mean: self.mean()? })
+    }
+}
+
+/// The trip's statistics as they build up.
+#[derive(Debug, Clone, Copy, Default, Serialize, Deserialize)]
+struct StatsAcc {
+    rpm: Acc,
+    coolant: Acc,
+    oil: Acc,
+    outside: Acc,
+}
+
+/// The values read since the last [`Sample`] was closed.
+#[derive(Debug, Clone, Copy, Default)]
+struct Bucket {
+    start_ms: Option<u64>,
+    last_ms: u64,
+    speed: Acc,
+    rpm: Acc,
+    coolant: Acc,
+    oil: Acc,
+    outside: Acc,
+    fuel: Acc,
+    rate: Acc,
+    air: Acc,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -236,11 +575,55 @@ struct Active {
     start_pos: Option<Position>,
     #[serde(default)]
     end_pos: Option<Position>,
+    #[serde(default)]
+    stats: StatsAcc,
     /// The route so far; kept in its own file, not in the journal.
     #[serde(skip)]
     track: Vec<TrackPoint>,
+    /// The value series so far; also kept in its own file.
+    #[serde(skip)]
+    samples: Vec<Sample>,
+    #[serde(skip)]
+    bucket: Bucket,
     #[serde(skip)]
     last_sample: Option<(u64, f32)>, // (time, speed) of the previous speed sample
+}
+
+impl Active {
+    /// Ends the current sample and adds it to the series.
+    fn close_bucket(&mut self) {
+        let b = std::mem::take(&mut self.bucket);
+        if b.start_ms.is_none() {
+            return;
+        }
+        // the speed has not changed since its last reading: add the road up to now
+        if let Some((t0, v0)) = self.last_sample {
+            let dt = b.last_ms.saturating_sub(t0);
+            if dt > 0 && dt <= MAX_HOLD_MS {
+                self.integrated_km += v0 as f64 * dt as f64 / 3_600_000.0;
+                if v0 > 0.0 {
+                    self.moving_s_x1000 += dt;
+                    self.end_ms = b.last_ms;
+                }
+                self.last_sample = Some((b.last_ms, v0));
+            }
+        }
+        let r = |a: Acc| a.mean().map(|v| (v * 10.0).round() / 10.0);
+        // a value that did not come in this time has not changed (see MAX_HOLD_MS)
+        let prev = self.samples.last().cloned().unwrap_or_default();
+        self.samples.push(Sample {
+            time_ms: b.last_ms,
+            distance_km: (self.integrated_km * 1000.0).round() / 1000.0,
+            speed_kmh: r(b.speed).or(self.last_sample.map(|(_, v)| v)),
+            rpm: b.rpm.mean().map(f32::round).or(prev.rpm),
+            coolant_c: r(b.coolant).or(prev.coolant_c),
+            oil_c: r(b.oil).or(prev.oil_c),
+            outside_c: r(b.outside).or(prev.outside_c),
+            fuel_l: b.fuel.mean().map(|v| (v * 100.0).round() / 100.0).or(prev.fuel_l),
+            fuel_rate_lph: b.rate.mean().map(|v| (v * 100.0).round() / 100.0).or(prev.fuel_rate_lph),
+            air_mass_gs: r(b.air).or(prev.air_mass_gs),
+        });
+    }
 }
 
 #[derive(Debug, Default, Serialize, Deserialize)]
@@ -266,7 +649,14 @@ struct Data {
     parked: Option<Fix>,
     #[serde(default)]
     profile: CarProfile,
+    /// Whether the distances of trips recorded before the speed was held over gaps
+    /// have been made up from their series (see [`fill_holes`]).
+    #[serde(default)]
+    distances_filled: bool,
 }
+
+/// Which finished trips there are: their number and the latest one's start.
+type TripsKey = (usize, Option<u64>);
 
 pub struct Journal {
     path: Option<PathBuf>,
@@ -274,17 +664,20 @@ pub struct Journal {
     /// Whether this connection's first fuel reading has been compared yet.
     fuel_checked: bool,
     last_save_ms: u64,
-    /// Routes of finished trips when there is no file to keep them in (tests).
+    /// Routes and series of finished trips when there is no file to keep them in (tests).
     memory_tracks: BTreeMap<u64, Vec<TrackPoint>>,
+    memory_samples: BTreeMap<u64, Vec<Sample>>,
     /// Speed samples at or above [`START_SPEED_KMH`] while no trip is running: the
     /// car may be moving off. Replayed into the trip once the move is confirmed.
     moving_off: Vec<(u64, f32)>,
+    /// [`Journal::fuel_per_air`], with the finished trips it was learnt from.
+    fuel_per_air_cache: Cell<Option<(TripsKey, Option<f64>)>>,
 }
 
 impl Journal {
     /// A journal that lives only in memory.
     pub fn in_memory() -> Self {
-        Self { path: None, data: Data::default(), fuel_checked: false, last_save_ms: 0, memory_tracks: BTreeMap::new(), moving_off: Vec::new() }
+        Self { path: None, data: Data::default(), fuel_checked: false, last_save_ms: 0, memory_tracks: BTreeMap::new(), memory_samples: BTreeMap::new(), moving_off: Vec::new(), fuel_per_air_cache: Cell::new(None) }
     }
 
     /// Opens (or creates) the journal stored in `path`. An unreadable file is an
@@ -294,18 +687,27 @@ impl Journal {
     pub fn open(path: &Path) -> std::io::Result<Self> {
         let data = match std::fs::read(path) {
             Ok(bytes) if bytes.is_empty() => Data::default(),
-            Ok(bytes) => serde_json::from_slice(&bytes)
-                .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?,
+            Ok(bytes) => {
+                let mut data: Data = serde_json::from_slice(&bytes)
+                    .map_err(|e| std::io::Error::new(std::io::ErrorKind::InvalidData, e))?;
+                data.last_values.retain(|_, v| v.value.is_finite());
+                data
+            }
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Data::default(),
             Err(e) => return Err(e),
         };
         let mut journal =
-            Self { path: Some(path.to_path_buf()), data, fuel_checked: false, last_save_ms: 0, memory_tracks: BTreeMap::new(), moving_off: Vec::new() };
+            Self { path: Some(path.to_path_buf()), data, fuel_checked: false, last_save_ms: 0, memory_tracks: BTreeMap::new(), memory_samples: BTreeMap::new(), moving_off: Vec::new(), fuel_per_air_cache: Cell::new(None) };
         if let Some(start) = journal.data.active.as_ref().map(|a| a.start_ms) {
             let track = journal.read_track(start);
+            let samples = journal.read_samples(start);
             if let Some(a) = &mut journal.data.active {
                 a.track = track;
+                a.samples = samples;
             }
+        }
+        if !journal.data.distances_filled {
+            journal.fill_old_distances();
         }
         Ok(journal)
     }
@@ -336,6 +738,7 @@ impl Journal {
             "start_utc,end_utc,distance_km,moving_min,avg_speed_kmh,max_speed_kmh,max_rpm,fuel_used_l,l_per_100km,end_odometer_km,type,start_address,end_address,note\n",
         );
         let opt = |v: Option<f64>, digits: usize| v.map(|v| format!("{v:.digits$}")).unwrap_or_default();
+        let k = self.fuel_per_air();
         for t in &self.data.trips {
             out += &format!(
                 "{},{},{:.2},{:.1},{:.1},{:.0},{:.0},{},{},{},{},{},{},{}\n",
@@ -346,8 +749,8 @@ impl Journal {
                 t.avg_speed_kmh(),
                 t.max_speed_kmh,
                 t.max_rpm,
-                opt(t.fuel_used_l, 2),
-                opt(t.consumption_l_per_100km(), 1),
+                opt(t.fuel_l(k), 2),
+                opt(t.consumption_l_per_100km(k), 1),
                 opt(t.end_odometer_km, 0),
                 t.kind.as_str(),
                 csv_field(t.start_address.as_deref().unwrap_or("")),
@@ -390,9 +793,8 @@ impl Journal {
             return false;
         }
         self.memory_tracks.remove(&start_ms);
-        if let Some(file) = self.track_file(start_ms) {
-            let _ = std::fs::remove_file(file);
-        }
+        self.memory_samples.remove(&start_ms);
+        self.remove_series(start_ms);
         self.save();
         true
     }
@@ -446,11 +848,12 @@ impl Journal {
     }
 
     pub fn totals(&self) -> Totals {
+        let k = self.fuel_per_air();
         self.data.trips.iter().fold(Totals::default(), |mut t, trip| {
             t.trips += 1;
             t.distance_km += trip.distance_km;
             t.moving_s += trip.moving_s;
-            t.fuel_used_l += trip.fuel_used_l.unwrap_or(0.0);
+            t.fuel_used_l += trip.fuel_l(k).unwrap_or(0.0);
             t
         })
     }
@@ -470,6 +873,7 @@ impl Journal {
             if a.paused_at_ms.is_none() {
                 a.paused_at_ms = Some(a.end_ms);
                 a.last_sample = None;
+                a.close_bucket();
             }
         }
         self.save();
@@ -486,9 +890,13 @@ impl Journal {
     }
 
     /// Feeds the values of one message from the dongle.
+    ///
+    /// Values that are not finite numbers (the dongle sends the odd NaN or infinity for
+    /// some objects) are ignored: they mean nothing, and JSON cannot hold them.
     pub fn on_values(&mut self, elements: &[DataElement], now_ms: u64) {
-        let get = |url| elements.iter().find(|e| e.url == url && e.state == state::OK).map(|e| e.value);
-        for e in elements.iter().filter(|e| e.state == state::OK) {
+        let good = |e: &&DataElement| e.state == state::OK && e.value.is_finite();
+        let get = |url| elements.iter().filter(good).find(|e| e.url == url).map(|e| e.value);
+        for e in elements.iter().filter(good) {
             self.data.last_values.insert(e.url, LastValue { value: e.value, precision: e.precision, time_ms: now_ms });
         }
 
@@ -511,6 +919,37 @@ impl Journal {
         }
         if let Some(speed) = get(URL_SPEED) {
             self.on_speed(speed, now_ms);
+        }
+        if let Some(a) = self.data.active.as_mut().filter(|a| a.paused_at_ms.is_none()) {
+            if a.bucket.start_ms.is_some_and(|s| now_ms.saturating_sub(s) >= SAMPLE_EVERY_MS) {
+                a.close_bucket();
+            }
+            let b = &mut a.bucket;
+            b.start_ms.get_or_insert(now_ms);
+            b.last_ms = now_ms;
+            let oil = get(URL_OIL).or_else(|| get(URL_OIL_DASH));
+            for (v, bucket, stat) in [
+                (get(URL_COOLANT), &mut b.coolant, Some(&mut a.stats.coolant)),
+                (oil, &mut b.oil, Some(&mut a.stats.oil)),
+                (get(URL_OUTSIDE), &mut b.outside, Some(&mut a.stats.outside)),
+                (get(URL_SPEED), &mut b.speed, None),
+                (get(URL_FUEL_L), &mut b.fuel, None),
+                (get(URL_FUEL_RATE), &mut b.rate, None),
+                (get(URL_AIR_MASS), &mut b.air, None),
+            ] {
+                if let Some(v) = v {
+                    bucket.add(v);
+                    if let Some(stat) = stat {
+                        stat.add(v);
+                    }
+                }
+            }
+            if let Some(rpm) = get(URL_RPM) {
+                b.rpm.add(rpm);
+                if rpm > 0.0 {
+                    a.stats.rpm.add(rpm);
+                }
+            }
         }
         if self.data.active.is_some() && now_ms.saturating_sub(self.last_save_ms) >= SAVE_EVERY_MS {
             self.save_at(now_ms);
@@ -555,7 +994,7 @@ impl Journal {
             self.moving_off.clear();
             return;
         }
-        if self.moving_off.last().is_some_and(|&(t, _)| now_ms.saturating_sub(t) > MAX_SAMPLE_GAP_MS) {
+        if self.moving_off.last().is_some_and(|&(t, _)| now_ms.saturating_sub(t) > MAX_HOLD_MS) {
             self.moving_off.clear();
         }
         self.moving_off.push((now_ms, speed));
@@ -584,7 +1023,10 @@ impl Journal {
                     paused_at_ms: None,
                     start_pos: fix.map(|f| f.pos),
                     end_pos: fix.map(|f| f.pos),
+                    stats: StatsAcc::default(),
                     track: Vec::new(),
+                    samples: Vec::new(),
+                    bucket: Bucket::default(),
                     last_sample: None,
                 });
                 self.save_at(now_ms);
@@ -600,8 +1042,12 @@ impl Journal {
         let Some(a) = self.data.active.as_mut().filter(|a| a.paused_at_ms.is_none()) else { return };
         if let Some((t0, v0)) = a.last_sample {
             let dt = now_ms.saturating_sub(t0);
-            if dt <= MAX_SAMPLE_GAP_MS {
-                let mean = (v0 + speed) as f64 / 2.0;
+            let mean = match dt {
+                0..=MAX_SAMPLE_GAP_MS => Some((v0 + speed) as f64 / 2.0),
+                _ if dt <= MAX_HOLD_MS => Some(v0 as f64), // unchanged until now
+                _ => None,
+            };
+            if let Some(mean) = mean {
                 a.integrated_km += mean * dt as f64 / 3_600_000.0;
                 if mean > 0.0 {
                     a.moving_s_x1000 += dt;
@@ -614,16 +1060,17 @@ impl Journal {
     }
 
     fn finish(&mut self) -> Option<Trip> {
-        let a = self.data.active.take()?;
+        let mut a = self.data.active.take()?;
+        a.close_bucket();
         let trip = summarize(&a);
         let kept = (trip.distance_km >= MIN_TRIP_KM).then(|| {
             self.data.trips.push(trip.clone());
             trip
         });
         if kept.is_some() {
-            self.write_track(a.start_ms, &a.track);
-        } else if let Some(file) = self.track_file(a.start_ms) {
-            let _ = std::fs::remove_file(file);
+            self.write_series(a.start_ms, &a.track, &a.samples);
+        } else {
+            self.remove_series(a.start_ms);
         }
         self.save();
         kept
@@ -662,38 +1109,125 @@ impl Journal {
         }
     }
 
+    /// Litres of fuel per kg of intake air for this car, learnt from how the tank level
+    /// fell over the latest [`FUEL_PER_AIR_TRIPS`] trips against the air the engine
+    /// took in; `None` until the level has fallen by [`FUEL_PER_AIR_MIN_LITRES`] (or
+    /// for a car that does not report the air mass). Worked out again only when the
+    /// finished trips change.
+    pub fn fuel_per_air(&self) -> Option<f64> {
+        let key = (self.data.trips.len(), self.data.trips.last().map(|t| t.start_ms));
+        if let Some((k, v)) = self.fuel_per_air_cache.get() {
+            if k == key {
+                return v;
+            }
+        }
+        let n = self.data.trips.len();
+        let series: Vec<Vec<Sample>> = self.data.trips[n.saturating_sub(FUEL_PER_AIR_TRIPS)..]
+            .iter()
+            .map(|t| self.read_samples(t.start_ms))
+            .collect();
+        let (fuel, air) = fuel_and_air(&series);
+        let v = (fuel >= FUEL_PER_AIR_MIN_LITRES && air > 0.0).then(|| fuel / air);
+        self.fuel_per_air_cache.set(Some((key, v)));
+        v
+    }
+
+    /// The value series of the trip that started at `start_ms` (finished or in
+    /// progress); empty for trips recorded before series were kept.
+    pub fn samples(&self, start_ms: u64) -> Vec<Sample> {
+        match &self.data.active {
+            Some(a) if a.start_ms == start_ms => a.samples.clone(),
+            _ => self.read_samples(start_ms),
+        }
+    }
+
     /// Where the car was when the link last dropped, with the time of that fix.
     pub fn parked(&self) -> Option<Fix> {
         self.data.parked
     }
 
-    /// Routes live next to the journal, one small file per trip, so the journal
-    /// itself stays quick to load and rewrite.
-    fn track_file(&self, start_ms: u64) -> Option<PathBuf> {
+    /// Routes and value series live next to the journal, small files per trip
+    /// (`<start>.json`, `<start>.samples.json`), so the journal itself stays quick to
+    /// load and rewrite.
+    fn series_file(&self, start_ms: u64, suffix: &str) -> Option<PathBuf> {
         let path = self.path.as_ref()?;
-        Some(path.with_extension("tracks").join(format!("{start_ms}.json")))
+        Some(path.with_extension("tracks").join(format!("{start_ms}{suffix}.json")))
+    }
+
+    fn read_file<T: serde::de::DeserializeOwned + Default>(&self, start_ms: u64, suffix: &str) -> Option<T> {
+        let file = self.series_file(start_ms, suffix)?;
+        Some(std::fs::read(file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default())
     }
 
     fn read_track(&self, start_ms: u64) -> Vec<TrackPoint> {
-        match self.track_file(start_ms) {
-            Some(file) => std::fs::read(file).ok().and_then(|b| serde_json::from_slice(&b).ok()).unwrap_or_default(),
-            None => self.memory_tracks.get(&start_ms).cloned().unwrap_or_default(),
+        self.read_file(start_ms, TRACK_SUFFIX)
+            .unwrap_or_else(|| self.memory_tracks.get(&start_ms).cloned().unwrap_or_default())
+    }
+
+    fn read_samples(&self, start_ms: u64) -> Vec<Sample> {
+        let mut samples = self.read_raw_samples(start_ms);
+        fill_holes(&mut samples);
+        samples
+    }
+
+    fn read_raw_samples(&self, start_ms: u64) -> Vec<Sample> {
+        self.read_file(start_ms, SAMPLES_SUFFIX)
+            .unwrap_or_else(|| self.memory_samples.get(&start_ms).cloned().unwrap_or_default())
+    }
+
+    /// Once, for trips recorded before the speed was held over gaps: adds the road
+    /// they left out (up to a third on the motorway), and their intake air.
+    fn fill_old_distances(&mut self) {
+        for i in 0..self.data.trips.len() {
+            let mut samples = self.read_raw_samples(self.data.trips[i].start_ms);
+            let Some(raw_km) = samples.last().map(|s| s.distance_km) else { continue };
+            let moving_ms = fill_holes(&mut samples);
+            let added_km = samples.last().map_or(0.0, |s| s.distance_km) - raw_km;
+            let t = &mut self.data.trips[i];
+            if t.air_kg.is_none() {
+                t.air_kg = intake_air_kg(&samples).map(|kg| kg.iter().sum());
+            }
+            // only where the distance came from the speed (not from the odometer)
+            if added_km > 0.0 && (t.distance_km - raw_km).abs() < 0.5 {
+                t.distance_km += added_km;
+                t.moving_s += moving_ms / 1000;
+            }
+        }
+        self.data.distances_filled = true;
+        self.save();
+    }
+
+    /// Writes one series file (nothing for an empty series).
+    fn write_file<T: Serialize>(&self, start_ms: u64, suffix: &str, items: &[T]) {
+        if items.is_empty() {
+            return;
+        }
+        if let (Some(file), Ok(bytes)) = (self.series_file(start_ms, suffix), serde_json::to_vec(items)) {
+            if let Some(dir) = file.parent() {
+                let _ = std::fs::create_dir_all(dir);
+            }
+            let _ = write_durably(&file, &bytes);
         }
     }
 
-    fn write_track(&mut self, start_ms: u64, track: &[TrackPoint]) {
-        if track.is_empty() {
-            return;
-        }
-        match self.track_file(start_ms) {
-            Some(file) => {
-                if let (Some(dir), Ok(bytes)) = (file.parent(), serde_json::to_vec(track)) {
-                    let _ = std::fs::create_dir_all(dir);
-                    let _ = write_durably(&file, &bytes);
-                }
-            }
-            None => {
+    fn write_series(&mut self, start_ms: u64, track: &[TrackPoint], samples: &[Sample]) {
+        if self.path.is_some() {
+            self.write_file(start_ms, TRACK_SUFFIX, track);
+            self.write_file(start_ms, SAMPLES_SUFFIX, samples);
+        } else {
+            if !track.is_empty() {
                 self.memory_tracks.insert(start_ms, track.to_vec());
+            }
+            if !samples.is_empty() {
+                self.memory_samples.insert(start_ms, samples.to_vec());
+            }
+        }
+    }
+
+    fn remove_series(&self, start_ms: u64) {
+        for suffix in [TRACK_SUFFIX, SAMPLES_SUFFIX] {
+            if let Some(file) = self.series_file(start_ms, suffix) {
+                let _ = std::fs::remove_file(file);
             }
         }
     }
@@ -712,18 +1246,17 @@ impl Journal {
     /// Best effort: the journal keeps working in memory if the disk write fails.
     fn save(&self) {
         let Some(path) = &self.path else { return };
-        if let Some(a) = self.data.active.as_ref().filter(|a| !a.track.is_empty()) {
-            if let (Some(file), Ok(bytes)) = (self.track_file(a.start_ms), serde_json::to_vec(&a.track)) {
-                if let Some(dir) = file.parent() {
-                    let _ = std::fs::create_dir_all(dir);
-                }
-                let _ = write_durably(&file, &bytes);
-            }
+        if let Some(a) = &self.data.active {
+            self.write_file(a.start_ms, TRACK_SUFFIX, &a.track);
+            self.write_file(a.start_ms, SAMPLES_SUFFIX, &a.samples);
         }
         let Ok(bytes) = serde_json::to_vec(&self.data) else { return };
         let _ = write_durably(path, &bytes);
     }
 }
+
+const TRACK_SUFFIX: &str = "";
+const SAMPLES_SUFFIX: &str = ".samples";
 
 /// Replaces the file at `path` with `bytes` so that a crash or a power loss at any
 /// moment leaves either the old contents or the new ones: written to a temporary file,
@@ -805,11 +1338,18 @@ fn summarize(a: &Active) -> Trip {
         max_rpm: a.max_rpm,
         end_odometer_km: a.end_odometer_km,
         fuel_used_l,
+        air_kg: intake_air_kg(&a.samples).map(|kg| kg.iter().sum()),
         start_pos: a.start_pos,
         end_pos: a.end_pos,
         kind: TripKind::Unset,
         note: String::new(),
         start_address: None,
         end_address: None,
+        stats: TripStats {
+            rpm: a.stats.rpm.span(),
+            coolant_c: a.stats.coolant.span(),
+            oil_c: a.stats.oil.span(),
+            outside_c: a.stats.outside.span(),
+        },
     }
 }

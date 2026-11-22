@@ -61,6 +61,7 @@ class DongleService : Service() {
             thread(name = "openplug-session") {
                 Session.run(applicationContext)
                 running = false
+                WidgetFeed.update(applicationContext)
                 stopForeground(STOP_FOREGROUND_REMOVE)
                 stopSelf()
             }
@@ -68,6 +69,7 @@ class DongleService : Service() {
                 var shown = content
                 while (running) {
                     Thread.sleep(UPDATE_EVERY_MS)
+                    WidgetFeed.update(applicationContext)
                     val next = Content.now()
                     if (running && next != shown) {
                         shown = next
@@ -101,8 +103,14 @@ class DongleService : Service() {
                     } else {
                         Content("Connected to the car", "A trip starts when the car moves", null)
                     }
-                    is LinkState.Waiting, is LinkState.Connecting ->
-                        Content("Waiting for the car", "Connects by itself when the ignition is on", null)
+                    is LinkState.Waiting, is LinkState.Connecting -> journal.active?.let { paused ->
+                        // the link is down mid-trip: it carries on if the car drives off in time
+                        Content(
+                            "Trip paused · ${km(paused.distanceKm)}",
+                            "Carries on if you drive off within 15 minutes",
+                            km(paused.distanceKm),
+                        )
+                    } ?: Content("Waiting for the car", "Connects by itself when the ignition is on", null)
                     is LinkState.Failed -> Content("OpenPlug stopped", state.message, null)
                     LinkState.Idle -> Content("OpenPlug", "Not connected", null)
                 }

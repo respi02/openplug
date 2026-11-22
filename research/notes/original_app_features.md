@@ -51,7 +51,9 @@ vehicle data, challenges/trophies, service partners and appointments.
 - `core/src/journal.rs`: the trip state machine (start on speed, pause on link loss,
   resume, finish after 15 minutes) and refuel detection, with distance from the
   speed integral cross-checked against the odometer, moving time, maximum speed and
-  rpm, and fuel used from the tank level; the last value of every data object; from
+  rpm, and fuel used from the intake air (litres per kg of air learnt from how the
+  tank level falls; the tank level alone where the car reports no air mass); the last
+  value of every data object; from
   position fixes, each trip's route, its start and end, the parking place and the
   place of a refuel; CSV export. Shared by both apps.
 - Both apps: a Car tab (live values, or the last known state and the parking place),

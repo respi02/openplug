@@ -6,11 +6,13 @@ struct ContentView: View {
     // `--trips` opens on the Trips tab (handy for screenshots and scripted checks)
     @State private var tab = CommandLine.arguments.contains("--trips") ? 1
         : CommandLine.arguments.contains("--settings") ? 2 : 0
+    @State private var carPages: [CarPage] = []
+    @Environment(\.openURL) private var openURL
 
     var body: some View {
         TabView(selection: $tab) {
             // `.id`: after "Erase all data", each tab starts over from what is stored now
-            CarTab(onSetUp: { tab = 2 })
+            CarTab(onSetUp: { tab = 2 }, pages: $carPages)
                 .id(model.erasures)
                 .tabItem { Label("Car", systemImage: "car.fill") }
                 .tag(0)
@@ -24,6 +26,24 @@ struct ContentView: View {
                 .tag(2)
         }
         .tint(Palette.accent)
+        .onOpenURL(perform: open)
+    }
+
+    /// The widgets' links: openplug://car, …/fuel, …/distance, …/trip (the last one),
+    /// …/trips, …/parked (opens Maps).
+    private func open(_ url: URL) {
+        guard url.scheme == "openplug" else { return }
+        switch url.host() {
+        case "fuel": (tab, carPages) = (0, [.fuel])
+        case "distance": (tab, carPages) = (0, [.distance])
+        case "trip": (tab, carPages) = (0, [.lastTrip])
+        case "trips": tab = 1
+        case "parked":
+            (tab, carPages) = (0, [])
+            if let p = model.journal.parked,
+               let maps = URL(string: "http://maps.apple.com/?ll=\(p.lat),\(p.lon)&q=Parked%20car") { openURL(maps) }
+        default: (tab, carPages) = (0, [])
+        }
     }
 }
 
@@ -65,12 +85,14 @@ extension Color {
 
 /// A white, bordered, rounded panel.
 struct Panel<Content: View>: View {
+    /// Takes all the height it is offered (to match its neighbours in a row).
+    var fills = false
     @ViewBuilder var content: Content
 
     var body: some View {
         VStack(alignment: .leading, spacing: 0) { content }
             .padding(16)
-            .frame(maxWidth: .infinity, alignment: .leading)
+            .frame(maxWidth: .infinity, maxHeight: fills ? .infinity : nil, alignment: .topLeading)
             .background(Palette.panel, in: RoundedRectangle(cornerRadius: 18))
             .overlay(RoundedRectangle(cornerRadius: 18).strokeBorder(Palette.line))
     }

@@ -1,0 +1,13 @@
+<?xml version="1.0" encoding="UTF-8"?>
+<!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
+<plist version="1.0">
+<dict>
+	<!-- The target's own group first (the default for new items); the second is shared
+	     by the watch app and its complications (see Shared/CarSnapshot.swift). -->
+	<key>keychain-access-groups</key>
+	<array>
+		<string>$(AppIdentifierPrefix)org.openplug.app.watchkitapp.complications</string>
+		<string>$(AppIdentifierPrefix)org.openplug.shared</string>
+	</array>
+</dict>
+</plist>

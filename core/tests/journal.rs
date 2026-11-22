@@ -1,12 +1,17 @@
 //! The trip and refuel journal, driven with synthetic value streams.
 
 use openplug_core::dongle::{state, DataElement};
-use openplug_core::journal::{Journal, TRIP_FINISH_AFTER_MS};
+use openplug_core::journal::{
+    fill_holes, fuel_and_air, short_term_consumption, Journal, Sample, SAMPLE_EVERY_MS, TRIP_FINISH_AFTER_MS,
+};
 
 const SPEED: u32 = 0x0002_0000;
 const FUEL: u32 = 0x0002_0002;
 const ODO: u32 = 0x0002_0004;
 const RPM: u32 = 0x0004_0000;
+const COOLANT: u32 = 0x0004_0001;
+const OUTSIDE: u32 = 0x0002_0006;
+const AIR: u32 = 0x0004_000e;
 
 fn el(url: u32, value: f32) -> DataElement {
     DataElement { url, state: state::OK, value, precision: Some(1) }
@@ -44,7 +49,7 @@ fn a_drive_becomes_a_trip_after_the_grace_period() {
     assert_eq!(trip.max_rpm, 2000.0);
     assert!((trip.fuel_used_l.unwrap() - 0.8).abs() < 1e-3);
     assert!((trip.avg_speed_kmh() - 72.0).abs() < 0.5);
-    assert!((trip.consumption_l_per_100km().unwrap() - 6.67).abs() < 0.05);
+    assert!((trip.consumption_l_per_100km(None).unwrap() - 6.67).abs() < 0.05);
     assert_eq!(j.totals().trips, 1);
 }
 
@@ -375,4 +380,197 @@ fn the_tank_size_and_service_interval_give_a_level_and_a_reminder() {
     let s = j.service_status(t).unwrap();
     assert_eq!((s.km_left, s.days_left), (Some(400.0), None));
     assert!(s.due_soon());
+}
+
+#[test]
+fn a_trip_keeps_a_value_series_and_statistics() {
+    let dir = std::env::temp_dir().join(format!("openplug-series-{}", std::process::id()));
+    std::fs::create_dir_all(&dir).unwrap();
+    let path = dir.join("journal.json");
+    let _ = std::fs::remove_file(&path);
+    let _ = std::fs::remove_dir_all(path.with_extension("tracks"));
+
+    let mut t = 1_000_000;
+    let mut j = Journal::open(&path).unwrap();
+    j.on_connected(t);
+    j.on_values(&[el(FUEL, 40.0)], t);
+    // 20 min at 60 km/h = 20 km burning 6 l/100 km, the gauge in 0.1 l steps; the
+    // engine warms from 10 to 90 °C
+    for s in 0..1200u64 {
+        let km = s as f64 / 60.0;
+        let mut values = vec![el(SPEED, 60.0), el(RPM, if s < 600 { 1800.0 } else { 2200.0 })];
+        if s % 5 == 0 {
+            values.push(el(FUEL, ((40.0 - km * 0.06) * 10.0).round() as f32 / 10.0));
+            values.push(el(COOLANT, (10.0 + 80.0 * (km / 20.0)) as f32));
+            values.push(el(OUTSIDE, 7.5));
+        }
+        j.on_values(&values, t);
+        t += 1000;
+    }
+    j.on_disconnected(t);
+
+    // the series is saved with the paused trip and read back after a restart
+    drop(j);
+    let mut j = Journal::open(&path).unwrap();
+    let start = j.active_trip().unwrap().start_ms;
+    let samples = j.samples(start);
+    let expected = (1200 * 1000 / SAMPLE_EVERY_MS) as usize;
+    assert!(samples.len().abs_diff(expected) <= 1, "{} samples", samples.len());
+    assert!(samples.windows(2).all(|w| w[0].time_ms < w[1].time_ms && w[0].distance_km <= w[1].distance_km));
+    assert_eq!(samples[3].speed_kmh, Some(60.0));
+    assert!((samples.last().unwrap().distance_km - 20.0).abs() < 0.1);
+
+    // short-term consumption: nothing for the first 2 km, then close to 6 l/100 km
+    let c = short_term_consumption(&samples, None);
+    assert!(c.iter().zip(&samples).filter(|(_, s)| s.distance_km < 1.9).all(|(c, _)| c.is_none()));
+    for (c, s) in c.iter().zip(&samples).filter(|(_, s)| s.distance_km > 5.0) {
+        let c = c.expect("known after 5 km");
+        assert!((c - 6.0).abs() < 0.8, "{c} at {} km", s.distance_km); // the 0.1 l steps alone give ±11 %
+    }
+
+    let trip = j.tick(t + TRIP_FINISH_AFTER_MS).expect("finished");
+    let rpm = trip.stats.rpm.expect("rpm stats");
+    assert_eq!((rpm.min, rpm.max), (1800.0, 2200.0));
+    assert!((rpm.mean - 2000.0).abs() < 1.0);
+    let coolant = trip.stats.coolant_c.expect("coolant stats");
+    assert!(coolant.min <= 10.5 && coolant.max >= 89.0, "{coolant:?}");
+    assert_eq!(trip.stats.outside_c.map(|s| (s.min, s.max)), Some((7.5, 7.5)));
+    assert!(trip.stats.oil_c.is_none(), "not reported");
+
+    // the finished trip keeps its series; deleting the trip removes it
+    assert_eq!(j.samples(start), samples);
+    assert!(path.with_extension("tracks").join(format!("{start}.samples.json")).exists());
+    assert!(j.delete_trip(start));
+    assert!(j.samples(start).is_empty());
+    std::fs::remove_dir_all(&dir).unwrap();
+}
+
+#[test]
+fn a_fuel_rate_gives_the_short_term_consumption_directly() {
+
+    let s = |d: f64, v: f32, r: f32| Sample { distance_km: d, speed_kmh: Some(v), fuel_rate_lph: Some(r), ..Default::default() };
+    let c = short_term_consumption(&[s(0.0, 0.0, 0.8), s(0.1, 50.0, 3.0)], None);
+    assert_eq!(c[0], None, "standing");
+    assert!((c[1].unwrap() - 6.0).abs() < 1e-9);
+}
+
+#[test]
+fn values_that_are_not_numbers_never_make_the_log_unreadable() {
+    let path = std::env::temp_dir().join(format!("openplug-nan-{}.json", std::process::id()));
+    let _ = std::fs::remove_file(&path);
+    let mut t = 1_000;
+    {
+        let mut j = Journal::open(&path).unwrap();
+        j.on_connected(t);
+        drive(&mut j, &mut t, 60.0, 60);
+        // the dongle sends the odd NaN or infinity, also for values the journal uses
+        j.on_values(&[el(0x1e, f32::NAN), el(SPEED, f32::NAN), el(COOLANT, f32::INFINITY), el(ODO, f32::NAN)], t);
+        drive(&mut j, &mut t, 60.0, 60);
+        j.on_disconnected(t);
+    }
+    let j = Journal::open(&path).expect("the log reads back");
+    let trip = j.active_trip().unwrap();
+    assert!((trip.distance_km - 2.0).abs() < 0.05, "{}", trip.distance_km);
+    assert!(!j.last_values().contains_key(&0x1e));
+    assert!(!j.last_values().contains_key(&ODO));
+
+    // a log written before NaN was refused holds `null` for it: it opens, without it
+    let text = std::fs::read_to_string(&path).unwrap().replacen(
+        "\"last_values\":{",
+        "\"last_values\":{\"30\":{\"value\":null,\"precision\":1,\"time_ms\":5},",
+        1,
+    );
+    assert!(text.contains("\"30\":{\"value\":null"));
+    std::fs::write(&path, text).unwrap();
+    let j = Journal::open(&path).expect("an old log with a null value reads");
+    assert!(!j.last_values().contains_key(&30));
+    assert!(j.last_values().contains_key(&SPEED));
+    let _ = std::fs::remove_file(&path);
+}
+
+#[test]
+fn a_steady_speed_the_car_stops_reporting_still_covers_road() {
+    // the car sends the speed only when it changes: at a steady 108 km/h nothing comes
+    // for a minute while the other values go on
+    let mut j = Journal::in_memory();
+    let mut t = 1_000_000;
+    j.on_connected(t);
+    drive(&mut j, &mut t, 108.0, 60); // 1.8 km
+    for _ in 0..60 {
+        j.on_values(&[el(RPM, 2100.0), el(AIR, 30.0)], t); // 1.8 km more, no speed
+        t += 1000;
+    }
+    drive(&mut j, &mut t, 108.0, 60); // 1.8 km
+    j.on_disconnected(t);
+    let trip = j.tick(t + TRIP_FINISH_AFTER_MS).expect("finished");
+    assert!((trip.distance_km - 5.4).abs() < 0.05, "{} km", trip.distance_km);
+    assert!(trip.moving_s >= 178, "{} s", trip.moving_s);
+    // the samples carry the speed through the quiet minute, and the road grows steadily
+    let samples = j.samples(trip.start_ms);
+    assert!(samples.iter().all(|s| s.speed_kmh == Some(108.0)), "{samples:?}");
+    assert!(samples.windows(2).all(|w| w[1].distance_km - w[0].distance_km > 0.15), "{samples:?}");
+}
+
+#[test]
+fn holes_in_a_series_from_before_are_filled() {
+    // recorded before the speed was held: three quiet samples at 120 km/h
+    let s = |i: u64, d: f64, v: Option<f32>| Sample { time_ms: i * 10_000, distance_km: d, speed_kmh: v, ..Default::default() };
+    let mut samples = vec![
+        s(0, 0.0, Some(120.0)),
+        s(1, 0.333, Some(120.0)),
+        s(2, 0.333, None),
+        s(3, 0.333, None),
+        s(4, 0.333, None),
+        s(5, 0.5, Some(120.0)), // half of this stretch was lost too
+        s(6, 0.833, Some(120.0)),
+        // a stop: no speed while standing, then moving off slowly
+        s(7, 0.85, Some(6.0)),
+        s(8, 0.85, None),
+        s(9, 0.86, Some(5.0)),
+    ];
+    let added_ms = fill_holes(&mut samples);
+    assert!((samples[6].distance_km - 2.0).abs() < 0.01, "{samples:?}");
+    assert_eq!(samples[3].speed_kmh, Some(120.0));
+    assert_eq!(samples[8].speed_kmh, None, "standing: not made up");
+    assert!((samples[9].distance_km - 2.027).abs() < 0.01, "{samples:?}");
+    assert!((added_ms as i64 - 35_000).abs() < 500, "{added_ms} ms");
+    // filling again changes nothing
+    let again = samples.clone();
+    fill_holes(&mut samples);
+    assert_eq!(samples, again);
+}
+
+#[test]
+fn the_consumption_follows_the_intake_air_once_the_tank_has_taught_it() {
+    // 21 kg of air per litre (a diesel); the tank level, in 0.1 l steps, only now and then
+    let trip = |level: f32, air_gs: f32, kmh: f32, n: u64| -> Vec<Sample> {
+        (0..n)
+            .map(|i| Sample {
+                time_ms: i * SAMPLE_EVERY_MS,
+                // a sample closes its ten seconds: the first one is already on the road
+                distance_km: kmh as f64 * ((i + 1) * SAMPLE_EVERY_MS) as f64 / 3_600_000.0,
+                speed_kmh: Some(kmh),
+                rpm: Some(1800.0),
+                air_mass_gs: Some(air_gs),
+                fuel_l: (i % 30 == 0 || i == n - 1).then(|| {
+                    let burnt = (air_gs as f64 * ((i + 1) * SAMPLE_EVERY_MS) as f64 / 1e6) / 21.0;
+                    ((level as f64 - burnt) * 10.0).round() as f32 / 10.0
+                }),
+                ..Default::default()
+            })
+            .collect()
+    };
+    let trips = vec![trip(40.0, 30.0, 100.0, 360), trip(38.1, 12.0, 50.0, 360), trip(55.0, 30.0, 100.0, 120)];
+    let (fuel, air) = fuel_and_air(&trips); // the third trip, after a refuel, starts afresh
+    let k = fuel / air;
+    assert!((1.0 / k - 21.0).abs() < 1.0, "{} kg/l", 1.0 / k);
+
+    // at 100 km/h, 30 g/s of air is 108 kg/h, 5.1 l/h: 5.1 l/100 km
+    let c = short_term_consumption(&trips[0], Some(k));
+    assert_eq!(c[0], None, "not enough road yet");
+    for c in &c[3..] {
+        assert!((c.unwrap() - 5.14).abs() < 0.3, "{c:?}");
+    }
+    // without a fuel per air, a car that reports the air shows nothing rather than guessing
+    assert!(short_term_consumption(&trips[0], None).iter().all(Option::is_none));
 }

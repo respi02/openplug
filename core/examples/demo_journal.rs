@@ -20,6 +20,7 @@ const RANGE: u32 = 0x0002_0005;
 const RPM: u32 = 0x0004_0000;
 const COOLANT: u32 = 0x0004_0001;
 const OIL: u32 = 0x0002_0030;
+const OUTSIDE: u32 = 0x0002_0006;
 const BATTERY: u32 = 0x0005_0001;
 const DAYS_SINCE_SERVICE: u32 = 0x0007_0009;
 const KM_SINCE_SERVICE: u32 = 0x0007_0012;
@@ -169,7 +170,10 @@ fn main() {
         if d.refuel_before {
             fuel += REFUEL_L;
         }
-        let tank = |fuel: f64, odo: f64| vec![el(ODO, odo.round(), 0), el(FUEL, fuel, 1), el(RANGE, fuel / L_PER_KM, 0)];
+        // the gauge reads in 0.1 l steps
+        let tank = |fuel: f64, odo: f64| {
+            vec![el(ODO, odo.round(), 0), el(FUEL, (fuel * 10.0).round() / 10.0, 1), el(RANGE, fuel / L_PER_KM, 0)]
+        };
         j.on_position(path[0].0, path[0].1, t);
         j.on_values(&tank(fuel, odometer), t);
         for _ in 0..5 {
@@ -179,6 +183,14 @@ fn main() {
 
         // one sample a second along the path; slower in town at both ends
         let length = length_km(&path);
+        // fuel used so far: L_PER_KM on average, swinging ±25 % along the way and exact
+        // at the end, so the short-term consumption has something to show
+        let waves = (length / 4.0).round().max(1.0);
+        let swing = 0.25 * L_PER_KM * length / (waves * std::f64::consts::PI);
+        let used = |km: f64| km * L_PER_KM + swing * (waves * std::f64::consts::PI * km / length).sin();
+        // a cool morning; the engine warms up over the first kilometres
+        let outside = 4.0 + (d.day % 5) as f64 * 2.0 + d.hour as f64 / 4.0;
+        let warm = |km: f64, hot: f64, km_to_warm: f64| outside + (hot - outside) * (1.0 - (-km / km_to_warm).exp());
         let (mut leg, mut along_leg, mut done_km, mut second) = (0usize, 0.0f64, 0.0f64, 0u64);
         while leg + 1 < path.len() {
             let town = done_km < 2.5 || length - done_km < 2.5;
@@ -201,8 +213,16 @@ fn main() {
             if second % 3 == 0 {
                 j.on_position(pos.0, pos.1, t);
             }
-            if second % 60 == 0 {
-                j.on_values(&tank(fuel - done_km * L_PER_KM, odometer + done_km), t);
+            if second % 5 == 0 {
+                j.on_values(&tank(fuel - used(done_km), odometer + done_km), t);
+                j.on_values(
+                    &[
+                        el(COOLANT, warm(done_km, 90.0, 3.0).round(), 0),
+                        el(OIL, warm(done_km, 96.0, 6.0).round(), 0),
+                        el(OUTSIDE, (outside * 2.0).round() / 2.0, 1),
+                    ],
+                    t,
+                );
             }
             t += 1000;
             second += 1;

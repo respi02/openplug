@@ -133,6 +133,22 @@ itself carries none.
 g/s. Engine speed is `0x0004_0000`, in plain rpm. Likewise `0x0007_0009` /
 `0x0007_0012` count days / km *since* the last service, not until the next one.
 
+## Values come when they change
+
+The dongle sends a data object only when its value changes, not at the subscribed
+rate. On a motorway drive (22 Nov 2026) the vehicle speed came 3,057 times, and only
+32 of them repeated the value before. At a steady speed nothing came for up to a
+minute while the other objects kept arriving. The fuel in the tank and the odometer
+change rarely, so they come rarely: a few times per trip, in 0.1 l and 1 km steps. The
+fuel level also rises by up to 0.7 l while the car stands, as the fuel settles.
+
+A missing value therefore means "unchanged" while the link is up. The journal holds
+the last speed over such gaps when it integrates the distance. Ignoring the gaps lost
+up to a third of the distance on the motorway. The journal also learns the fuel per
+kg of intake air (`0x0004_000e`) from how the tank level falls across trips, and
+works out the consumption from that. On our car this is about 21 kg of air per litre,
+which suggests a diesel. A petrol engine burns about 14.7 kg of air per kg of fuel.
+
 ## What this proves
 
 The whole read path is understood end-to-end and reproducible from the Rust core:

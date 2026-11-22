@@ -1,5 +1,6 @@
 package com.openplug
 
+import android.content.Intent
 import android.os.Bundle
 import androidx.activity.ComponentActivity
 import androidx.activity.compose.setContent
@@ -23,6 +24,7 @@ import androidx.compose.material3.Text
 import androidx.compose.material3.darkColorScheme
 import androidx.compose.material3.lightColorScheme
 import androidx.compose.runtime.Composable
+import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -32,6 +34,8 @@ import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
+import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import kotlinx.coroutines.flow.MutableStateFlow
 import java.util.Locale
 
 class MainActivity : ComponentActivity() {
@@ -40,11 +44,30 @@ class MainActivity : ComponentActivity() {
         enableEdgeToEdge()
         Session.openJournal(applicationContext)
         Session.resume(applicationContext) // a wanted session that is not running (process was killed)
+        WidgetFeed.update(applicationContext)
+        if (savedInstanceState == null) opened(intent)
         setContent {
             MaterialTheme(if (isSystemInDarkTheme()) DarkColors else LightColors) {
                 OpenPlugScreen()
             }
         }
+    }
+
+    override fun onNewIntent(intent: Intent) {
+        super.onNewIntent(intent)
+        opened(intent)
+    }
+
+    private fun opened(intent: Intent?) {
+        intent?.getStringExtra(OPEN)?.let { requested.value = it }
+    }
+
+    companion object {
+        /** Extra naming the screen to open: car, fuel, odometer, trip (the last one) or trips. */
+        const val OPEN = "open"
+
+        /** A screen a widget asked for, until the UI has opened it. */
+        internal val requested = MutableStateFlow<String?>(null)
     }
 }
 
@@ -98,6 +121,14 @@ private val DarkColors = darkColorScheme(
 @Composable
 fun OpenPlugScreen() {
     var tab by rememberSaveable { mutableIntStateOf(0) }
+    val requested by MainActivity.requested.collectAsStateWithLifecycle()
+    LaunchedEffect(requested) {
+        when (requested) {
+            null -> {}
+            "trips" -> { tab = 1; MainActivity.requested.value = null }
+            else -> tab = 0 // the Car tab takes it from here
+        }
+    }
     Scaffold(
         bottomBar = {
             NavigationBar(containerColor = MaterialTheme.colorScheme.surfaceContainerLowest) {

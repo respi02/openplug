@@ -1,6 +1,16 @@
 package com.openplug
 
 import android.text.format.DateUtils
+import androidx.activity.compose.BackHandler
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.layout.IntrinsicSize
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.text.TextAutoSize
+import androidx.compose.runtime.LaunchedEffect
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.saveable.rememberSaveable
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.draw.clip
 import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
@@ -39,13 +49,14 @@ import com.openplug.core.ServiceDue
 import com.openplug.core.TripRecord
 
 /** Data objects the Car tab shows (see the catalog in research/notes/live_protocol.md). */
-private object Url {
+internal object Url {
     const val SPEED = 0x020000u
     const val FUEL_PERCENT = 0x020001u
     const val FUEL = 0x020002u
     const val ODOMETER = 0x020004u
     const val RANGE = 0x020005u
     const val OUTSIDE = 0x020006u
+    const val CAR_AVERAGE = 0x02001au
     const val OIL_DASH = 0x020030u
     const val RPM = 0x040000u
     const val COOLANT = 0x040001u
@@ -55,24 +66,72 @@ private object Url {
     const val SERVICE_KM = 0x070012u
 }
 
-/** A value to show: live while connected, otherwise the last one remembered. */
-private class Shown(val value: Double, val precision: Int, val timeMs: Long?)
+/** A value to show: live while connected, otherwise the last one remembered (with its time). */
+internal class Shown(val value: Double, val precision: Int, val timeMs: Long?)
 
-@Composable
-fun CarTab(onSetUp: () -> Unit) {
-    val state by Session.state.collectAsStateWithLifecycle()
-    val readings by Session.readings.collectAsStateWithLifecycle()
-    val journal by Session.journal.collectAsStateWithLifecycle()
-    val context = LocalContext.current
-    val connected = state is LinkState.Connected
+/** The car's values as the Car tab and its statistics show them. */
+internal class CarValues(connected: Boolean, readings: List<com.openplug.core.Reading>, private val journal: JournalSnapshot) {
+    private val live = if (connected) readings.filter { it.available }.associateBy { it.url } else emptyMap()
+    private val last = journal.last.associateBy { it.url }
 
-    val live = if (connected) readings.filter { it.available }.associateBy { it.url } else emptyMap()
-    val last = journal.last.associateBy { it.url }
     fun shown(url: UInt): Shown? =
         live[url]?.let { Shown(it.value.toDouble(), it.precision.toInt(), null) }
             ?: last[url]?.let { Shown(it.value.toDouble(), it.precision.toInt(), it.timeMs.toLong()) }
+
     fun text(url: UInt, unit: String, decimals: Int? = null): String? =
         shown(url)?.let { number(it.value, decimals ?: it.precision) + unit }
+
+    /** The fuel in the tank as a share of the tank: from the car, else from the tank size. */
+    val fuelLevel: Double? get() = (shown(Url.FUEL_PERCENT)?.let { it.value / 100 } ?: journal.fuelFraction)?.coerceIn(0.0, 1.0)
+}
+
+@Composable
+internal fun carValues(): CarValues {
+    val state by Session.state.collectAsStateWithLifecycle()
+    val readings by Session.readings.collectAsStateWithLifecycle()
+    val journal by Session.journal.collectAsStateWithLifecycle()
+    return CarValues(state is LinkState.Connected, readings, journal)
+}
+
+@Composable
+fun CarTab(onSetUp: () -> Unit) {
+    // what the tab shows instead of itself: "fuel", "odometer" or "trip"
+    var open by rememberSaveable { mutableStateOf<String?>(null) }
+    val journal by Session.journal.collectAsStateWithLifecycle()
+    // a widget's button: open the screen it asks for
+    val requested by MainActivity.requested.collectAsStateWithLifecycle()
+    LaunchedEffect(requested) {
+        when (requested) {
+            "fuel", "odometer", "trip" -> open = requested
+            "car" -> open = null
+            else -> return@LaunchedEffect
+        }
+        MainActivity.requested.value = null
+    }
+    val trip = journal.active ?: journal.trips.firstOrNull()
+    when (open) {
+        "fuel", "odometer", "trip" -> {
+            BackHandler { open = null }
+            when (open) {
+                "fuel" -> FuelStats(onBack = { open = null })
+                "odometer" -> OdometerStats(onBack = { open = null })
+                else -> trip?.let { TripDetail(it, onBack = { open = null }, backLabel = "My car") } ?: run { open = null }
+            }
+            return
+        }
+    }
+    CarScreen(onSetUp, onOpen = { open = it })
+}
+
+@Composable
+private fun CarScreen(onSetUp: () -> Unit, onOpen: (String) -> Unit) {
+    val state by Session.state.collectAsStateWithLifecycle()
+    val journal by Session.journal.collectAsStateWithLifecycle()
+    val context = LocalContext.current
+    val connected = state is LinkState.Connected
+    val values = carValues()
+    fun shown(url: UInt): Shown? = values.shown(url)
+    fun text(url: UInt, unit: String, decimals: Int? = null): String? = values.text(url, unit, decimals)
 
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 16.dp),
@@ -128,20 +187,15 @@ fun CarTab(onSetUp: () -> Unit) {
         val fuel = shown(Url.FUEL)
         val odometer = text(Url.ODOMETER, "", 0)
         if (fuel != null || odometer != null) {
-            Row(horizontalArrangement = Arrangement.spacedBy(12.dp)) {
-                Panel(Modifier.weight(1f)) {
-                    Row(verticalAlignment = Alignment.CenterVertically) {
-                        Icon(
-                            painterResource(R.drawable.ic_fuel), null,
-                            Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant,
-                        )
-                        Caption("Fuel", Modifier.padding(start = 8.dp))
-                    }
+            // both tiles as tall as the taller one; each opens its statistics
+            Row(Modifier.height(IntrinsicSize.Min), horizontalArrangement = Arrangement.spacedBy(12.dp)) {
+                Panel(Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(18.dp)).clickable { onOpen("fuel") }) {
+                    TileHeading("Fuel", R.drawable.ic_fuel)
                     BigValue(fuel?.let { number(it.value, 1) + " l" } ?: "–")
-                    (shown(Url.FUEL_PERCENT)?.let { it.value / 100 } ?: journal.fuelFraction)?.let { level ->
+                    values.fuelLevel?.let { level ->
                         val low = level < 0.15
                         LinearProgressIndicator(
-                            progress = { level.toFloat().coerceIn(0f, 1f) },
+                            progress = { level.toFloat() },
                             modifier = Modifier.fillMaxWidth().padding(vertical = 6.dp),
                             color = if (low) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.primary,
                             drawStopIndicator = {},
@@ -149,17 +203,17 @@ fun CarTab(onSetUp: () -> Unit) {
                     }
                     text(Url.RANGE, " km range", 0)?.let { Caption(it) }
                 }
-                Panel(Modifier.weight(1f)) {
-                    Caption("Odometer")
-                    BigValue(odometer ?: "–")
-                    Caption("km")
+                Panel(Modifier.weight(1f).fillMaxHeight().clip(RoundedCornerShape(18.dp)).clickable { onOpen("odometer") }) {
+                    TileHeading("Odometer", R.drawable.ic_odometer)
+                    BigValue(odometer?.let { "$it km" } ?: "–")
+                    weekKm(journal)?.let { Caption(km(it) + " this week") }
                 }
             }
         }
 
         if (!connected) {
             if (Settings.recordRoutes(context)) journal.parked?.let { ParkedCard(it) }
-            (journal.active ?: journal.trips.firstOrNull())?.let { LastTrip(it) }
+            (journal.active ?: journal.trips.firstOrNull())?.let { LastTrip(it, onOpen = { onOpen("trip") }) }
             val days = text(Url.SERVICE_DAYS, " days", 0)
             val distance = text(Url.SERVICE_KM, " km", 0)
             val due = journal.service
@@ -203,7 +257,7 @@ fun CarTab(onSetUp: () -> Unit) {
 }
 
 /** "in 580 km or in 25 days" — what is left until the next service. */
-private fun serviceLeft(due: ServiceDue): String = buildList {
+internal fun serviceLeft(due: ServiceDue): String = buildList {
     due.kmLeft?.let { add(if (it < 0) number(-it, 0) + " km overdue" else "in " + number(it, 0) + " km") }
     due.daysLeft?.let {
         add(
@@ -310,18 +364,40 @@ private fun HeroStat(value: String, label: String, quiet: Color, modifier: Modif
     }
 }
 
+/** Distance driven since Monday (finished trips and the one in progress). */
+internal fun weekKm(journal: JournalSnapshot): Double? {
+    val trips = journal.trips + listOfNotNull(journal.active)
+    if (trips.isEmpty()) return null
+    val monday = java.time.LocalDate.now().with(java.time.DayOfWeek.MONDAY)
+        .atStartOfDay(java.time.ZoneId.systemDefault()).toInstant().toEpochMilli()
+    return trips.filter { it.startMs.toLong() >= monday }.sumOf { it.distanceKm }
+}
+
+/** The caption of a Car tile, with a hint that it opens more. */
 @Composable
-private fun BigValue(text: String) {
-    Text(text, Modifier.padding(top = 8.dp), style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold)
+private fun TileHeading(title: String, icon: Int) {
+    Row(verticalAlignment = Alignment.CenterVertically) {
+        Icon(painterResource(icon), null, Modifier.size(18.dp), tint = MaterialTheme.colorScheme.onSurfaceVariant)
+        Caption(title, Modifier.padding(start = 8.dp).weight(1f))
+        Caption("›")
+    }
 }
 
 @Composable
-private fun LastTrip(trip: TripRecord) {
+private fun BigValue(text: String) {
+    Text(
+        text, Modifier.padding(top = 8.dp), style = MaterialTheme.typography.headlineMedium, fontWeight = FontWeight.SemiBold,
+        maxLines = 1, softWrap = false, autoSize = TextAutoSize.StepBased(minFontSize = 18.sp, maxFontSize = 28.sp),
+    )
+}
+
+@Composable
+private fun LastTrip(trip: TripRecord, onOpen: () -> Unit) {
     val context = LocalContext.current
     fun time(ms: ULong) = DateUtils.formatDateTime(context, ms.toLong(), DateUtils.FORMAT_SHOW_TIME)
-    Panel {
+    Panel(Modifier.clip(RoundedCornerShape(18.dp)).clickable(onClick = onOpen)) {
         Row {
-            Caption("Last trip", Modifier.weight(1f))
+            Caption("Last trip ›", Modifier.weight(1f))
             Caption(
                 DateUtils.getRelativeTimeSpanString(
                     trip.startMs.toLong(), System.currentTimeMillis(), DateUtils.DAY_IN_MILLIS,

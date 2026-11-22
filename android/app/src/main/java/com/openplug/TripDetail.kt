@@ -8,6 +8,10 @@ import android.graphics.drawable.GradientDrawable
 import android.net.Uri
 import android.text.format.DateUtils
 import androidx.compose.foundation.Canvas
+import com.openplug.core.TripSample
+import androidx.compose.foundation.layout.size
+import androidx.compose.foundation.layout.fillMaxHeight
+import androidx.compose.foundation.background
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -68,22 +72,26 @@ import org.osmdroid.views.overlay.CopyrightOverlay
 import org.osmdroid.views.overlay.Marker
 import org.osmdroid.views.overlay.Polyline
 
-/** One trip: its route on a map (when positions were recorded), the speed along it, its numbers. */
+/**
+ * One trip: its route on a map (when positions were recorded), the speed, engine,
+ * temperatures and consumption along it, and its numbers.
+ */
 @Composable
-fun TripDetail(trip: TripRecord, onBack: () -> Unit) {
+fun TripDetail(trip: TripRecord, onBack: () -> Unit, backLabel: String = "Trips") {
     val context = LocalContext.current
     val journal by Session.journal.collectAsStateWithLifecycle()
     // a trip in progress grows: reload its route as the journal moves on
     val live = journal.active?.takeIf { it.startMs == trip.startMs }
     val shown = live ?: trip
     val route = remember(trip.startMs, live?.movingS) { Session.route(trip.startMs) }
+    val samples = remember(trip.startMs, live?.movingS) { Session.samples(trip.startMs) }
     fun time(ms: ULong) = DateUtils.formatDateTime(context, ms.toLong(), DateUtils.FORMAT_SHOW_TIME)
 
     Column(
         Modifier.fillMaxSize().verticalScroll(rememberScrollState()).padding(horizontal = 20.dp, vertical = 8.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        TextButton(onClick = onBack, contentPadding = PaddingValues(0.dp)) { Text("‹ Trips") }
+        TextButton(onClick = onBack, contentPadding = PaddingValues(0.dp)) { Text("‹ $backLabel") }
         Column {
             Text(
                 DateUtils.formatDateTime(
@@ -103,6 +111,17 @@ fun TripDetail(trip: TripRecord, onBack: () -> Unit) {
 
         if (route.size >= 2) {
             RouteMap(route, Modifier.fillMaxWidth().height(260.dp).clip(RoundedCornerShape(18.dp)))
+        } else {
+            Text(
+                "No route was recorded for this trip. Switch on Record routes in Settings to see trips on a map.",
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+
+        if (samples.size >= 2) {
+            SeriesPanel(samples, shown)
+        } else if (route.size >= 2) {
+            // trips from before value series were kept: the speed from the route
             Panel {
                 Row {
                     Caption("Speed", Modifier.weight(1f))
@@ -114,11 +133,6 @@ fun TripDetail(trip: TripRecord, onBack: () -> Unit) {
                     Caption(time(route.last().timeMs))
                 }
             }
-        } else {
-            Text(
-                "No route was recorded for this trip. Switch on Record routes in Settings to see trips on a map.",
-                color = MaterialTheme.colorScheme.onSurfaceVariant,
-            )
         }
 
         Panel {
@@ -130,10 +144,26 @@ fun TripDetail(trip: TripRecord, onBack: () -> Unit) {
                     (shown.consumptionLPer100km?.let { number(it, 1) + " l" } ?: "–") to "per 100 km",
                 ),
                 listOf(
+                    (shown.rpm?.let { number(it.mean.toDouble(), 0) + " rpm" } ?: "–") to "average engine speed",
                     "${number(shown.maxRpm.toDouble(), 0)} rpm" to "highest engine speed",
+                ),
+                if (shown.coolantC != null || shown.oilC != null) {
+                    listOf(
+                        (shown.coolantC?.let { degrees(it.min) + " → " + degrees(it.max) } ?: "–") to "coolant",
+                        (shown.oilC?.let { degrees(it.min) + " → " + degrees(it.max) } ?: "–") to "oil",
+                    )
+                } else {
+                    null
+                },
+                listOf(
+                    (
+                        shown.outsideC?.let {
+                            if (it.max - it.min < 1) degrees(it.mean) else degrees(it.min) + " – " + degrees(it.max)
+                        } ?: "–"
+                        ) to "outside",
                     (shown.endOdometerKm?.let { number(it, 0) + " km" } ?: "–") to "odometer at the end",
                 ),
-            ).forEachIndexed { i, row ->
+            ).filterNotNull().forEachIndexed { i, row ->
                 Row(Modifier.padding(top = if (i > 0) 16.dp else 0.dp)) {
                     row.forEach { (value, label) ->
                         Column(Modifier.weight(1f)) {
@@ -205,6 +235,132 @@ private fun Logbook(trip: TripRecord, onDeleted: () -> Unit) {
     }
 }
 
+fun degrees(v: Float): String = number(v.toDouble(), 0) + " °C"
+
+/** What the chart under the map shows. */
+private enum class Series(val label: String, val title: String) {
+    SPEED("Speed", "Speed"),
+    ENGINE("Engine", "Engine speed"),
+    TEMPERATURE("Temp.", "Temperatures"),
+    CONSUMPTION("Fuel", "Short-term consumption"),
+}
+
+/** One line of a chart: its name, colour and (time, value) points. */
+private class Line(val name: String, val color: androidx.compose.ui.graphics.Color, val points: List<Pair<Long, Float>>)
+
+/** The trip's value series as a chart, one quantity at a time. */
+@Composable
+private fun SeriesPanel(samples: List<TripSample>, trip: TripRecord) {
+    val context = LocalContext.current
+    val colors = MaterialTheme.colorScheme
+    var series by rememberSaveable { mutableStateOf(Series.SPEED) }
+    fun line(name: String, color: androidx.compose.ui.graphics.Color, v: (TripSample) -> Float?) =
+        Line(name, color, samples.mapNotNull { s -> v(s)?.let { s.timeMs.toLong() to it } })
+    val lines = when (series) {
+        Series.SPEED -> listOf(line("km/h", colors.primary) { it.speedKmh })
+        Series.ENGINE -> listOf(line("rpm", colors.primary) { it.rpm })
+        Series.TEMPERATURE -> listOf(
+            line("Coolant", colors.primary) { it.coolantC },
+            line("Oil", colors.tertiary) { it.oilC },
+            line("Outside", colors.onSurfaceVariant) { it.outsideC },
+        )
+        Series.CONSUMPTION -> listOf(line("l/100 km", colors.primary) { s -> s.consumptionLPer100km?.let { minOf(it, 30.0).toFloat() } })
+    }.filter { it.points.isNotEmpty() }
+    val caption = when (series) {
+        Series.SPEED -> "max ${number(trip.maxSpeedKmh.toDouble(), 0)} km/h"
+        Series.ENGINE -> lines.firstOrNull()?.points?.maxOf { it.second }?.let { "max ${number(it.toDouble(), 0)} rpm" } ?: ""
+        Series.TEMPERATURE -> trip.outsideC?.let { "outside " + degrees(it.mean) } ?: ""
+        Series.CONSUMPTION -> trip.consumptionLPer100km?.let { "trip " + number(it, 1) + " l/100 km" } ?: ""
+    }
+    fun time(ms: Long) = DateUtils.formatDateTime(context, ms, DateUtils.FORMAT_SHOW_TIME)
+
+    Panel {
+        SingleChoiceSegmentedButtonRow(Modifier.fillMaxWidth()) {
+            Series.entries.forEachIndexed { i, s ->
+                SegmentedButton(
+                    selected = series == s,
+                    onClick = { series = s },
+                    shape = SegmentedButtonDefaults.itemShape(i, Series.entries.size),
+                    icon = {},
+                ) { Text(s.label, maxLines = 1) }
+            }
+        }
+        Row(Modifier.padding(top = 12.dp)) {
+            Caption(series.title, Modifier.weight(1f))
+            Caption(caption)
+        }
+        if (lines.isEmpty()) {
+            Text(
+                if (series == Series.CONSUMPTION) "Not known yet. It shows once there is some road behind, and on a new car once OpenPlug has seen the tank level fall by a few litres."
+                else "The car did not report this during the trip.",
+                Modifier.fillMaxWidth().padding(vertical = 40.dp),
+                color = colors.onSurfaceVariant,
+            )
+        } else {
+            val t0 = samples.first().timeMs.toLong()
+            val t1 = samples.last().timeMs.toLong()
+            val guide = trip.consumptionLPer100km?.takeIf { series == Series.CONSUMPTION }?.toFloat()
+            LineChart(lines, t0, t1, guide, Modifier.fillMaxWidth().height(130.dp).padding(top = 10.dp))
+            Row(Modifier.padding(top = 4.dp)) {
+                Caption(time(t0), Modifier.weight(1f))
+                Caption(time(t1))
+            }
+            if (series == Series.TEMPERATURE) {
+                Row(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
+                    lines.forEach { l ->
+                        Row(verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                            androidx.compose.foundation.layout.Box(
+                                Modifier.size(8.dp).background(l.color, androidx.compose.foundation.shape.CircleShape),
+                            )
+                            Caption(l.name, Modifier.padding(start = 6.dp))
+                        }
+                    }
+                }
+            }
+            if (series == Series.CONSUMPTION) {
+                Caption(
+                    "From the air the engine took in over the last kilometre, weighed by how the tank level falls over many trips. The dashed line is the whole trip.",
+                    Modifier.padding(top = 8.dp),
+                )
+            }
+        }
+    }
+}
+
+/** Lines over time, with the lowest and highest value at the left edge. */
+@Composable
+private fun LineChart(lines: List<Line>, t0: Long, t1: Long, guide: Float?, modifier: Modifier) {
+    val grid = MaterialTheme.colorScheme.outlineVariant
+    val quiet = MaterialTheme.colorScheme.onSurfaceVariant
+    val values = lines.flatMap { l -> l.points.map { it.second } } + listOfNotNull(guide)
+    val low = minOf(0f, values.min())
+    val high = values.max().let { if (it - low < 1f) low + 1f else it }
+    Row(modifier) {
+        Column(Modifier.fillMaxHeight().padding(end = 6.dp), verticalArrangement = Arrangement.SpaceBetween) {
+            Text(number(high.toDouble(), 0), style = MaterialTheme.typography.labelSmall, color = quiet)
+            Text(number(low.toDouble(), 0), style = MaterialTheme.typography.labelSmall, color = quiet)
+        }
+        Canvas(Modifier.weight(1f).fillMaxHeight()) {
+            val span = (t1 - t0).coerceAtLeast(1)
+            fun x(t: Long) = (t - t0).toFloat() / span * size.width
+            fun y(v: Float) = size.height - (v - low) / (high - low) * (size.height - 4.dp.toPx())
+            drawLine(grid, Offset(0f, size.height), Offset(size.width, size.height), strokeWidth = 1.dp.toPx())
+            drawLine(grid, Offset(0f, y(high)), Offset(size.width, y(high)), strokeWidth = 1.dp.toPx())
+            guide?.let {
+                drawLine(
+                    quiet, Offset(0f, y(it)), Offset(size.width, y(it)), strokeWidth = 1.dp.toPx(),
+                    pathEffect = androidx.compose.ui.graphics.PathEffect.dashPathEffect(floatArrayOf(10f, 8f)),
+                )
+            }
+            lines.forEach { l ->
+                val path = Path()
+                l.points.forEachIndexed { i, (t, v) -> if (i == 0) path.moveTo(x(t), y(v)) else path.lineTo(x(t), y(v)) }
+                drawPath(path, l.color, style = Stroke(2.2.dp.toPx(), cap = StrokeCap.Round, join = StrokeJoin.Round))
+            }
+        }
+    }
+}
+
 /** Speed along the route, as a plain line. */
 @Composable
 private fun SpeedChart(route: List<RoutePoint>, modifier: Modifier) {
@@ -227,7 +383,7 @@ private fun SpeedChart(route: List<RoutePoint>, modifier: Modifier) {
 
 /** An OpenStreetMap view (osmdroid): tiles are cached in the app's cache directory. */
 @SuppressLint("ClickableViewAccessibility")
-private fun mapView(context: Context, interactive: Boolean): MapView {
+private fun mapView(context: Context, interactive: Boolean, onTap: (() -> Unit)? = null): MapView {
     Configuration.getInstance().apply {
         userAgentValue = context.packageName // required by the tile servers' usage policy
         osmdroidBasePath = context.cacheDir.resolve("osmdroid")
@@ -241,7 +397,11 @@ private fun mapView(context: Context, interactive: Boolean): MapView {
             // inside a scrolling page: keep map gestures for the map
             setOnTouchListener { v, _ -> v.parent?.requestDisallowInterceptTouchEvent(true); false }
         } else {
-            setOnTouchListener { _, _ -> true }
+            // a still map: a tap opens it in a maps app
+            setOnTouchListener { _, e ->
+                if (e.action == android.view.MotionEvent.ACTION_UP) onTap?.invoke()
+                true
+            }
         }
     }
 }
@@ -309,7 +469,7 @@ fun ParkedCard(parked: ParkedAt) {
         }
         AndroidView(
             modifier = Modifier.fillMaxWidth().height(150.dp).padding(top = 10.dp).clip(RoundedCornerShape(12.dp)),
-            factory = { mapView(it, interactive = false) },
+            factory = { mapView(it, interactive = false, onTap = { openParked(context, parked) }) },
             update = { map ->
                 val at = GeoPoint(parked.lat, parked.lon)
                 map.overlays.clear()
@@ -339,10 +499,13 @@ fun ParkedCard(parked: ParkedAt) {
         }
         TextButton(
             contentPadding = PaddingValues(0.dp),
-            onClick = {
-                val uri = Uri.parse("geo:${parked.lat},${parked.lon}?q=${parked.lat},${parked.lon}(Parked car)")
-                runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, uri)) }
-            },
+            onClick = { openParked(context, parked) },
         ) { Text("Open in a maps app") }
     }
+}
+
+/** Shows where the car is parked in the phone's maps app. */
+private fun openParked(context: Context, parked: ParkedAt) {
+    val uri = Uri.parse("geo:${parked.lat},${parked.lon}?q=${parked.lat},${parked.lon}(Parked car)")
+    runCatching { context.startActivity(Intent(Intent.ACTION_VIEW, uri).addFlags(Intent.FLAG_ACTIVITY_NEW_TASK)) }
 }

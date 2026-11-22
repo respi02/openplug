@@ -1,0 +1,12 @@
+<?xml version="1.0" encoding="utf-8"?>
+<resources>
+    <string name="widget_description">Fuel, range and where the car is, as OpenPlug last saw it.</string>
+    <!-- the home screen widget: one calm look, as in the app -->
+    <color name="widget_ground">#FFFFFFFF</color>
+    <color name="widget_text">#FF15181C</color>
+    <color name="widget_quiet">#FF4D5550</color>
+    <color name="widget_accent">#FF0B6E99</color>
+    <color name="widget_amber">#FF8A4A07</color>
+    <color name="widget_track">#FFE2E5E0</color>
+    <color name="widget_button">#FFEEF0EC</color>
+</resources>
