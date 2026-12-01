@@ -6,6 +6,7 @@ import androidx.compose.foundation.clickable
 import androidx.compose.foundation.layout.IntrinsicSize
 import androidx.compose.foundation.layout.fillMaxHeight
 import androidx.compose.foundation.text.TextAutoSize
+import androidx.compose.runtime.DisposableEffect
 import androidx.compose.runtime.LaunchedEffect
 import androidx.compose.runtime.mutableStateOf
 import androidx.compose.runtime.saveable.rememberSaveable
@@ -40,6 +41,7 @@ import androidx.compose.ui.Alignment
 import androidx.compose.ui.Modifier
 import androidx.compose.ui.graphics.Color
 import androidx.compose.ui.platform.LocalContext
+import androidx.compose.ui.platform.LocalView
 import androidx.compose.ui.res.painterResource
 import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
@@ -107,6 +109,13 @@ fun CarTab(onSetUp: () -> Unit) {
             else -> return@LaunchedEffect
         }
         MainActivity.requested.value = null
+    }
+    // while connected with the car in front, the screen stays on, as in a navigation app
+    val state by Session.state.collectAsStateWithLifecycle()
+    val view = LocalView.current
+    DisposableEffect(view, state) {
+        view.keepScreenOn = state == LinkState.Connected
+        onDispose { view.keepScreenOn = false }
     }
     val trip = journal.active ?: journal.trips.firstOrNull()
     when (open) {

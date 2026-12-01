@@ -27,6 +27,17 @@ struct ContentView: View {
         }
         .tint(Palette.accent)
         .onOpenURL(perform: open)
+        .onChange(of: keepsScreenOn, initial: true) { _, on in
+            #if os(iOS)
+            UIApplication.shared.isIdleTimerDisabled = on
+            #endif
+        }
+    }
+
+    /// While connected with the car in front, the screen stays on, as in a navigation app.
+    private var keepsScreenOn: Bool {
+        guard tab == 0, case .connected = model.state else { return false }
+        return true
     }
 
     /// The widgets' links: openplug://car, …/fuel, …/distance, …/trip (the last one),
