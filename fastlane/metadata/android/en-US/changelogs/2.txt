@@ -1,0 +1,1 @@
+Tried on real drives (iPhone) for two weeks. Fixes distance and consumption for a car that reports values only when they change. New: finding and pairing the dongle from the app, home-screen widget, fuel and odometer statistics, value charts per trip, the screen stays on while connected on the Car tab. The trip log survives a sudden power-off.

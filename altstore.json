@@ -20,11 +20,11 @@
       "versions": [
         {
           "version": "0.1.0",
-          "buildVersion": "1",
-          "date": "2026-11-14",
-          "localizedDescription": "First pre-release. Not yet tried on a real drive: expect rough edges.",
-          "downloadURL": "https://github.com/respi02/openplug/releases/download/v0.1.0-alpha.1/OpenPlug.ipa",
-          "size": 917061,
+          "buildVersion": "2",
+          "date": "2026-12-01",
+          "localizedDescription": "Tried on real drives for two weeks. Fixes distance and fuel consumption for a car that reports values only when they change. New: home-screen and lock-screen widgets, fuel and odometer statistics, engine speed and temperatures per trip, the screen stays on while connected on the Car tab, and the Live Activity shows a paused trip instead of ending.",
+          "downloadURL": "https://github.com/respi02/openplug/releases/download/v0.1.0-alpha.2/OpenPlug.ipa",
+          "size": 1184716,
           "minOSVersion": "17.0"
         }
       ],
