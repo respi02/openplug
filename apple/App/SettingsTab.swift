@@ -73,6 +73,17 @@ struct SettingsTab: View {
                         Text("Documents › OpenPlug Recordings")
                         #endif
                     }
+                    #if os(iOS)
+                    if let expiry = SigningExpiry.date {
+                        LabeledContent {
+                            Text(expiry, format: .dateTime.day().month(.abbreviated).hour().minute())
+                                .foregroundStyle(expiry.timeIntervalSinceNow < 24 * 3600 ? .red : .secondary)
+                        } label: {
+                            Text("Signed until")
+                            Text("Builds signed with a free Apple account stop opening after 7 days. Reinstall before this date; a notification reminds you the day before.")
+                        }
+                    }
+                    #endif
                     Button(role: .destructive) {
                         askingToErase = true
                     } label: {
