@@ -43,6 +43,18 @@ open OpenPlug.xcodeproj      # run the "OpenPlug" scheme on My Mac or an iPhone
 signing team selected for the target (a free personal team works; the phone then has
 to trust the developer profile under Settings → General → VPN & Device Management).
 
+**Keeping a free-team build on the iPhone:** Apple signs builds of a free personal team
+for 7 days; after that the app no longer starts (a copy that is already running keeps
+going). `./auto-renew.sh install-agent` sets up a launchd agent on the Mac: once less
+than 3 days are left, it rebuilds the app with fresh profiles from a separate git
+worktree of `main` (your working tree is left alone) and installs it the next time the
+iPhone is reachable over Wi-Fi or USB and unlocked. It copies the app's data to the Mac
+first and starts the app again afterwards, because iOS does not relaunch an updated app
+by itself. `./auto-renew.sh status` shows when the build expires and whether the iPhone
+is reachable; notifications on the Mac report each renewal and anything that needs you
+(the Xcode licence after an update, signing in again, the iPhone out of reach). Details
+at the top of the script.
+
 **Release build for sideloading:** `./make-ipa.sh` builds an unsigned
 `build/OpenPlug.ipa` (Release configuration) for AltStore or SideStore, which sign it
 with each user's own Apple ID. `./make-altstore-source.py <tag> "<notes>"` then writes
