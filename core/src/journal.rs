@@ -11,7 +11,14 @@
 //! - A paused trip **resumes** if the car moves again (by the same rule) within
 //!   [`TRIP_FINISH_AFTER_MS`]; otherwise it is **finished** at the moment it paused.
 //! - A **refuel** is recorded when the first fuel reading of a new connection is more
-//!   than [`REFUEL_MIN_LITRES`] above the last one seen.
+//!   than [`REFUEL_MIN_LITRES`] above the last one seen. The tank level misses what
+//!   goes in above the top of the car's level sender, so the driver can add the litres
+//!   from the receipt; between two fill-ups to the top they measure the consumption
+//!   (see [`Journal::measured`]).
+//! - The car's speed (and the distance from it) reads a few percent high, as
+//!   speedometers must never read low. The routes tell by how much
+//!   ([`Journal::speed_factor`]); what the journal hands out is corrected by it
+//!   ([`Journal::speed_scale`]) unless the driver turns that off.
 //! - While a trip runs, the values that describe the drive (speed, engine speed,
 //!   temperatures, fuel) are kept as a **series**, one [`Sample`] per
 //!   [`SAMPLE_EVERY_MS`], and summed up as the trip's [`TripStats`].
@@ -64,6 +71,18 @@ pub const AIR_MIN_KM: f64 = 0.3;
 pub const FUEL_PER_AIR_TRIPS: usize = 40;
 /// ...once the tank level has been seen to fall by this much over them.
 pub const FUEL_PER_AIR_MIN_LITRES: f64 = 3.0;
+/// The receipts teach it instead once this many litres were measured between full
+/// fill-ups over road the journal recorded.
+pub const MEASURED_MIN_LITRES: f64 = 15.0;
+/// The consumption measured from the receipts covers this many of the latest stretches
+/// between full fill-ups.
+pub const MEASURED_STRETCHES: usize = 6;
+/// The speedometer's error is learnt from the routes of this many of the latest trips...
+pub const SPEED_FACTOR_TRIPS: usize = 40;
+/// ...from at least this many stretches of steady driving between route points...
+pub const SPEED_FACTOR_MIN_STRETCHES: usize = 100;
+/// ...at this speed or more, where a few metres of GPS error matter least.
+pub const SPEED_FACTOR_MIN_KMH: f32 = 40.0;
 
 const URL_SPEED: u32 = 0x0002_0000;
 const URL_FUEL_L: u32 = 0x0002_0002;
@@ -150,6 +169,16 @@ pub struct CarProfile {
     pub service_every_km: Option<f64>,
     #[serde(default)]
     pub service_every_days: Option<u32>,
+    /// Whether speeds and distances are corrected by the speedometer's error learnt
+    /// from the routes ([`Journal::speed_factor`]); unset means yes.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub correct_speed: Option<bool>,
+}
+
+impl CarProfile {
+    pub fn corrects_speed(&self) -> bool {
+        self.correct_speed.unwrap_or(true)
+    }
 }
 
 /// How far off the next service is, from the car's own "since the last service"
@@ -353,6 +382,49 @@ pub fn fuel_and_air(trips: &[Vec<Sample>]) -> (f64, f64) {
     (fuel, air)
 }
 
+/// How much the car's speed reads high against the phone's positions: the median, over
+/// stretches of steady driving (three route points a few seconds apart at the same car
+/// speed, at least [`SPEED_FACTOR_MIN_KMH`]), of the car's speed over the speed the
+/// positions give. About 1.06 means the car shows 6 % more than it drives. `None`
+/// with fewer than [`SPEED_FACTOR_MIN_STRETCHES`] such stretches, or for an
+/// implausible result (a speedometer may read 10 % + 4 km/h high, never low).
+pub fn speed_factor(tracks: &[Vec<TrackPoint>]) -> Option<f64> {
+    let mut ratios = Vec::new();
+    for track in tracks {
+        for w in track.windows(3) {
+            let (a, m, b) = (&w[0], &w[1], &w[2]);
+            let dt_ms = b.0.saturating_sub(a.0);
+            if !(4_000..=10_000).contains(&dt_ms) {
+                continue;
+            }
+            let (low, high) = (a.3.min(m.3).min(b.3), a.3.max(m.3).max(b.3));
+            if low < SPEED_FACTOR_MIN_KMH || high - low > 2.0 {
+                continue;
+            }
+            let metres = Position { lat: a.1, lon: a.2 }.distance_m(&Position { lat: b.1, lon: b.2 });
+            let gps_kmh = metres / dt_ms as f64 * 3600.0;
+            if gps_kmh >= 20.0 {
+                ratios.push(m.3 as f64 / gps_kmh);
+            }
+        }
+    }
+    if ratios.len() < SPEED_FACTOR_MIN_STRETCHES {
+        return None;
+    }
+    ratios.sort_by(f64::total_cmp);
+    let median = ratios[ratios.len() / 2];
+    (0.95..=1.2).contains(&median).then_some(median)
+}
+
+/// A trip's series with its speeds and distances multiplied by `scale` (see
+/// [`Journal::speed_scale`]).
+pub fn scale_samples(samples: &mut [Sample], scale: f64) {
+    for s in samples {
+        s.distance_km *= scale;
+        s.speed_kmh = s.speed_kmh.map(|v| v * scale as f32);
+    }
+}
+
 /// Series recorded before the journal held a value over the gaps between the car's
 /// reports (it sends one only when it changes) have holes: samples without a speed,
 /// and a distance that stood still while the car drove on. This fills them — the speed
@@ -460,18 +532,62 @@ impl Trip {
         let fuel = self.fuel_l(fuel_per_air)?;
         (self.distance_km >= 1.0 && fuel > 0.0).then(|| fuel / self.distance_km * 100.0)
     }
+
+    /// The trip with its distance and top speed multiplied by `scale` (see
+    /// [`Journal::speed_scale`]); the average speed and the consumption follow.
+    pub fn scaled(mut self, scale: f64) -> Self {
+        self.distance_km *= scale;
+        self.max_speed_kmh *= scale as f32;
+        self
+    }
 }
 
 /// One detected fill-up.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Refuel {
     pub time_ms: u64,
+    /// The rise of the tank level the car reported: short of what went in when the
+    /// tank was filled above the top of the car's level sender.
     pub added_l: f64,
     pub fuel_after_l: f64,
     pub odometer_km: Option<f64>,
     /// Where the car was parked when it was refuelled, if known.
     #[serde(default)]
     pub pos: Option<Position>,
+    /// What went in, from the receipt, as the driver entered it.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub receipt_l: Option<f64>,
+    /// What it cost, from the receipt (in the driver's currency).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub cost: Option<f64>,
+    /// Filled to the top (the pump clicked off): two such fill-ups measure the
+    /// consumption in between.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub full: bool,
+}
+
+impl Refuel {
+    /// What went in: from the receipt where entered, else from the tank level.
+    pub fn litres(&self) -> f64 {
+        self.receipt_l.unwrap_or(self.added_l)
+    }
+}
+
+/// The fuel measured at the pump: between two fill-ups to the top, what went in at the
+/// second one (and at any fill-up in between) is what the car burnt on the way.
+#[derive(Debug, Clone, Copy, PartialEq, Default)]
+pub struct Measured {
+    /// Litres burnt over the measured stretches...
+    pub litres: f64,
+    /// ...and the road, as the car counts it (see [`Journal::speed_scale`]): what the
+    /// journal recorded, or the odometer where trips are missing.
+    pub km: f64,
+    /// The litres burnt over the stretches the journal recorded all the way, and the
+    /// intake air over them.
+    pub recorded_litres: f64,
+    pub air_kg: f64,
+    /// How many stretches between full fill-ups.
+    pub stretches: u32,
 }
 
 /// The last reading of a data object, kept so the car's state can be shown while it
@@ -657,6 +773,8 @@ struct Data {
 
 /// Which finished trips there are: their number and the latest one's start.
 type TripsKey = (usize, Option<u64>);
+/// A value worked out from the finished trips and the refuels, with what it came from.
+type FuelCache = Cell<Option<((TripsKey, u64), Option<f64>)>>;
 
 pub struct Journal {
     path: Option<PathBuf>,
@@ -670,14 +788,34 @@ pub struct Journal {
     /// Speed samples at or above [`START_SPEED_KMH`] while no trip is running: the
     /// car may be moving off. Replayed into the trip once the move is confirmed.
     moving_off: Vec<(u64, f32)>,
-    /// [`Journal::fuel_per_air`], with the finished trips it was learnt from.
-    fuel_per_air_cache: Cell<Option<(TripsKey, Option<f64>)>>,
+    /// [`Journal::fuel_per_air`], with the finished trips and the refuels it was learnt
+    /// from.
+    fuel_per_air_cache: FuelCache,
+    /// [`Journal::speed_factor`], with the finished trips it was learnt from.
+    speed_factor_cache: Cell<Option<(TripsKey, Option<f64>)>>,
+    /// Counts changes to the refuels (detected, receipt entered), for the caches.
+    refuels_rev: u64,
 }
 
 impl Journal {
     /// A journal that lives only in memory.
     pub fn in_memory() -> Self {
-        Self { path: None, data: Data::default(), fuel_checked: false, last_save_ms: 0, memory_tracks: BTreeMap::new(), memory_samples: BTreeMap::new(), moving_off: Vec::new(), fuel_per_air_cache: Cell::new(None) }
+        Self::with(None, Data::default())
+    }
+
+    fn with(path: Option<PathBuf>, data: Data) -> Self {
+        Self {
+            path,
+            data,
+            fuel_checked: false,
+            last_save_ms: 0,
+            memory_tracks: BTreeMap::new(),
+            memory_samples: BTreeMap::new(),
+            moving_off: Vec::new(),
+            fuel_per_air_cache: Cell::new(None),
+            speed_factor_cache: Cell::new(None),
+            refuels_rev: 0,
+        }
     }
 
     /// Opens (or creates) the journal stored in `path`. An unreadable file is an
@@ -696,8 +834,7 @@ impl Journal {
             Err(e) if e.kind() == std::io::ErrorKind::NotFound => Data::default(),
             Err(e) => return Err(e),
         };
-        let mut journal =
-            Self { path: Some(path.to_path_buf()), data, fuel_checked: false, last_save_ms: 0, memory_tracks: BTreeMap::new(), memory_samples: BTreeMap::new(), moving_off: Vec::new(), fuel_per_air_cache: Cell::new(None) };
+        let mut journal = Self::with(Some(path.to_path_buf()), data);
         if let Some(start) = journal.data.active.as_ref().map(|a| a.start_ms) {
             let track = journal.read_track(start);
             let samples = journal.read_samples(start);
@@ -739,7 +876,8 @@ impl Journal {
         );
         let opt = |v: Option<f64>, digits: usize| v.map(|v| format!("{v:.digits$}")).unwrap_or_default();
         let k = self.fuel_per_air();
-        for t in &self.data.trips {
+        let scale = self.speed_scale();
+        for t in self.data.trips.iter().map(|t| t.clone().scaled(scale)) {
             out += &format!(
                 "{},{},{:.2},{:.1},{:.1},{:.0},{:.0},{},{},{},{},{},{},{}\n",
                 iso_utc(t.start_ms),
@@ -809,8 +947,116 @@ impl Journal {
             tank_l: positive(profile.tank_l),
             service_every_km: positive(profile.service_every_km),
             service_every_days: profile.service_every_days.filter(|d| *d > 0),
+            correct_speed: profile.correct_speed,
         };
         self.save();
+    }
+
+    /// Stores what the receipt of a refuel says: the litres, the cost and whether the
+    /// tank was filled to the top (`None` clears a value). Returns false if there is
+    /// no refuel at `time_ms`.
+    pub fn set_refuel_receipt(&mut self, time_ms: u64, litres: Option<f64>, cost: Option<f64>, full: bool) -> bool {
+        let Some(r) = self.data.refuels.iter_mut().find(|r| r.time_ms == time_ms) else { return false };
+        let positive = |v: Option<f64>| v.filter(|v| v.is_finite() && *v > 0.0);
+        r.receipt_l = positive(litres);
+        r.cost = positive(cost);
+        r.full = full;
+        self.refuels_rev += 1;
+        self.save();
+        true
+    }
+
+    /// What the car's speed reads over the true speed, from the routes of the latest
+    /// [`SPEED_FACTOR_TRIPS`] trips (see [`speed_factor`]); `None` until enough steady
+    /// driving was recorded with positions. Worked out again only when the finished
+    /// trips change.
+    pub fn speed_factor(&self) -> Option<f64> {
+        let key = self.trips_key();
+        if let Some((k, v)) = self.speed_factor_cache.get() {
+            if k == key {
+                return v;
+            }
+        }
+        let n = self.data.trips.len();
+        let tracks: Vec<Vec<TrackPoint>> = self.data.trips[n.saturating_sub(SPEED_FACTOR_TRIPS)..]
+            .iter()
+            .map(|t| self.read_track(t.start_ms))
+            .collect();
+        let v = speed_factor(&tracks);
+        self.speed_factor_cache.set(Some((key, v)));
+        v
+    }
+
+    /// What to multiply the car's speeds and distances by to get the true ones: the
+    /// inverse of [`Journal::speed_factor`], or 1 while it is unknown or the driver
+    /// turned the correction off. [`Journal::totals`] and [`Journal::export_csv`] have
+    /// it applied; trips, series and routes are kept as the car reported them (see
+    /// [`Trip::scaled`], [`scale_samples`]).
+    pub fn speed_scale(&self) -> f64 {
+        if !self.data.profile.corrects_speed() {
+            return 1.0;
+        }
+        self.speed_factor().map_or(1.0, |f| 1.0 / f)
+    }
+
+    /// The fuel measured at the pump over the latest [`MEASURED_STRETCHES`] stretches
+    /// between two fill-ups to the top whose receipts are entered (the closing one and
+    /// any in between); `None` until there is one.
+    pub fn measured(&self) -> Option<Measured> {
+        let r = &self.data.refuels;
+        let full: Vec<usize> = (0..r.len()).filter(|&i| r[i].full).collect();
+        let mut m = Measured::default();
+        for pair in full.windows(2).rev().take(MEASURED_STRETCHES) {
+            let (a, b) = (&r[pair[0]], &r[pair[1]]);
+            let Some(litres) = r[pair[0] + 1..=pair[1]].iter().map(|x| x.receipt_l).sum::<Option<f64>>() else {
+                continue;
+            };
+            // The odometer is read when the link comes up, not while driving, so at a
+            // refuel during a trip it can be behind by the road since: the recorded road
+            // is finer, the odometer only tells whether trips are missing.
+            let odometer = a.odometer_km.zip(b.odometer_km).map(|(a, b)| b - a).filter(|d| *d > 0.0);
+            let recorded = self.air_between(a.time_ms, b.time_ms);
+            let complete = |km: f64| odometer.is_none_or(|o| km >= 0.9 * o);
+            let km = match recorded {
+                Some((_, km)) if km > 0.0 && complete(km) => km,
+                _ => match odometer {
+                    Some(o) => o,
+                    None => continue,
+                },
+            };
+            m.litres += litres;
+            m.km += km;
+            m.stretches += 1;
+            if let Some((air, _)) = recorded.filter(|(air, km)| *air > 0.0 && complete(*km)) {
+                m.recorded_litres += litres;
+                m.air_kg += air;
+            }
+        }
+        (m.stretches > 0).then_some(m)
+    }
+
+    /// The intake air (kg) and the road (km, as the car counts it) recorded between two
+    /// moments, from the finished trips' series; `None` if a trip in between has no
+    /// air readings.
+    fn air_between(&self, from_ms: u64, to_ms: u64) -> Option<(f64, f64)> {
+        let (mut air, mut km) = (0.0, 0.0);
+        for t in self.data.trips.iter().filter(|t| t.end_ms > from_ms && t.start_ms < to_ms) {
+            let samples = self.read_samples(t.start_ms);
+            let kg = intake_air_kg(&samples)?;
+            let mut before = 0.0;
+            for (s, kg) in samples.iter().zip(kg) {
+                if s.time_ms > from_ms && s.time_ms <= to_ms {
+                    air += kg;
+                    km += s.distance_km - before;
+                }
+                before = s.distance_km;
+            }
+        }
+        Some((air, km))
+    }
+
+    fn trips_key(&self) -> TripsKey {
+        (self.data.trips.len(), self.data.trips.last().map(|t| t.start_ms))
     }
 
     /// The fuel in the tank as a share of the tank (0–1), when the tank size is
@@ -849,9 +1095,10 @@ impl Journal {
 
     pub fn totals(&self) -> Totals {
         let k = self.fuel_per_air();
+        let scale = self.speed_scale();
         self.data.trips.iter().fold(Totals::default(), |mut t, trip| {
             t.trips += 1;
-            t.distance_km += trip.distance_km;
+            t.distance_km += trip.distance_km * scale;
             t.moving_s += trip.moving_s;
             t.fuel_used_l += trip.fuel_l(k).unwrap_or(0.0);
             t
@@ -968,7 +1215,11 @@ impl Journal {
                         fuel_after_l: fuel,
                         odometer_km: self.data.last_odometer_km,
                         pos: self.data.parked.map(|f| f.pos),
+                        receipt_l: None,
+                        cost: None,
+                        full: false,
                     });
+                    self.refuels_rev += 1;
                     if let Some(a) = &mut self.data.active {
                         a.refuelled = true;
                     }
@@ -1109,25 +1360,29 @@ impl Journal {
         }
     }
 
-    /// Litres of fuel per kg of intake air for this car, learnt from how the tank level
-    /// fell over the latest [`FUEL_PER_AIR_TRIPS`] trips against the air the engine
-    /// took in; `None` until the level has fallen by [`FUEL_PER_AIR_MIN_LITRES`] (or
-    /// for a car that does not report the air mass). Worked out again only when the
-    /// finished trips change.
+    /// Litres of fuel per kg of intake air for this car: from the receipts once they
+    /// measured [`MEASURED_MIN_LITRES`] over recorded road ([`Journal::measured`]),
+    /// else learnt from how the tank level fell over the latest [`FUEL_PER_AIR_TRIPS`]
+    /// trips against the air the engine took in; `None` until the level has fallen by
+    /// [`FUEL_PER_AIR_MIN_LITRES`] (or for a car that does not report the air mass).
+    /// Worked out again only when the finished trips or the refuels change.
     pub fn fuel_per_air(&self) -> Option<f64> {
-        let key = (self.data.trips.len(), self.data.trips.last().map(|t| t.start_ms));
+        let key = (self.trips_key(), self.refuels_rev);
         if let Some((k, v)) = self.fuel_per_air_cache.get() {
             if k == key {
                 return v;
             }
         }
-        let n = self.data.trips.len();
-        let series: Vec<Vec<Sample>> = self.data.trips[n.saturating_sub(FUEL_PER_AIR_TRIPS)..]
-            .iter()
-            .map(|t| self.read_samples(t.start_ms))
-            .collect();
-        let (fuel, air) = fuel_and_air(&series);
-        let v = (fuel >= FUEL_PER_AIR_MIN_LITRES && air > 0.0).then(|| fuel / air);
+        let measured = self.measured().filter(|m| m.recorded_litres >= MEASURED_MIN_LITRES && m.air_kg > 0.0);
+        let v = measured.map(|m| m.recorded_litres / m.air_kg).or_else(|| {
+            let n = self.data.trips.len();
+            let series: Vec<Vec<Sample>> = self.data.trips[n.saturating_sub(FUEL_PER_AIR_TRIPS)..]
+                .iter()
+                .map(|t| self.read_samples(t.start_ms))
+                .collect();
+            let (fuel, air) = fuel_and_air(&series);
+            (fuel >= FUEL_PER_AIR_MIN_LITRES && air > 0.0).then(|| fuel / air)
+        });
         self.fuel_per_air_cache.set(Some((key, v)));
         v
     }

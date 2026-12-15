@@ -227,7 +227,7 @@ private struct RefuelRow: View {
                     .font(.subheadline).foregroundStyle(Palette.quiet)
             }
             Spacer()
-            Text("+" + litres(refuel.addedL)).fontWeight(.semibold).foregroundStyle(Palette.amber).monospacedDigit()
+            Text("+" + litres(refuel.litres)).fontWeight(.semibold).foregroundStyle(Palette.amber).monospacedDigit()
         }
     }
 }

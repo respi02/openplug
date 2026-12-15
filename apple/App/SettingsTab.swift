@@ -181,6 +181,7 @@ private struct CarSection: View {
     @State private var tank = ""
     @State private var everyKm = ""
     @State private var everyMonths = 0
+    @State private var correctSpeed = true
     @State private var loaded = false
 
     var body: some View {
@@ -209,6 +210,13 @@ private struct CarSection: View {
                     Text(m % 12 == 0 ? (m == 12 ? "year" : "\(m / 12) years") : "\(m) months").tag(m)
                 }
             }
+            Toggle(isOn: $correctSpeed) {
+                Text("Correct speed and distance")
+                Text(model.journal.speedFactor.map {
+                    "Your car shows \(number(($0 - 1) * 100, 1)) % more than it drives, measured with GPS on your trips. "
+                        + "Speedometers must never show less than the true speed, so they show more."
+                } ?? "Learnt with GPS once \"Record routes\" has been on for some steady driving. Speedometers must never show less than the true speed, so they show a few percent more.")
+            }
         } header: {
             Text("Car")
         } footer: {
@@ -222,7 +230,9 @@ private struct CarSection: View {
             tank = car.tankL.map(plain) ?? ""
             everyKm = car.serviceEveryKm.map(plain) ?? ""
             everyMonths = car.serviceEveryDays.map { Int((Double($0) / 30.4375).rounded()) } ?? 0
+            correctSpeed = car.correctSpeed
         }
+        .onChange(of: correctSpeed) { save() }
         .onChange(of: tank) { save() }
         .onChange(of: everyKm) { save() }
         .onChange(of: everyMonths) { save() }
@@ -236,7 +246,8 @@ private struct CarSection: View {
             return (try? Double(digits, format: .number)) ?? Double(digits.replacingOccurrences(of: ",", with: "."))
         }
         let days = everyMonths > 0 ? UInt32((Double(everyMonths) * 30.4375).rounded()) : nil
-        let settings = CarSettings(tankL: parse(tank), serviceEveryKm: parse(everyKm), serviceEveryDays: days)
+        let settings = CarSettings(tankL: parse(tank), serviceEveryKm: parse(everyKm), serviceEveryDays: days,
+                                   correctSpeed: correctSpeed)
         if settings != model.journal.car { model.setCar(settings) }
     }
 }

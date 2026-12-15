@@ -74,11 +74,17 @@ struct JournalSnapshot: Equatable {
     /// Where the car was when the link last dropped.
     var parked: ParkedAt?
     /// What the driver entered about the car.
-    var car = CarSettings(tankL: nil, serviceEveryKm: nil, serviceEveryDays: nil)
+    var car = CarSettings(tankL: nil, serviceEveryKm: nil, serviceEveryDays: nil, correctSpeed: true)
     /// The fuel in the tank as a share of the tank, when the tank size is set.
     var fuelFraction: Double?
     /// How far off the next service is, when an interval is set.
     var service: ServiceDue?
+    /// How much the car's speed reads high, learnt from the routes (1.06 = 6 % high).
+    var speedFactor: Double?
+    /// What live speeds are multiplied by to show the true speed (the trips already are).
+    var speedScale = 1.0
+    /// The consumption measured from the receipts between fill-ups to the top.
+    var measured: MeasuredConsumption?
 }
 
 /// Shared between the UI and the session thread: lets the user stop a session that
@@ -253,7 +259,7 @@ final class DongleModel: ObservableObject {
         WatchLink.shared.update(from: self)
         var connected = false
         if case .connected = state { connected = true }
-        let speed = readings.first { $0.url == 0x020000 && $0.available }.map { Double($0.value) }
+        let speed = readings.first { $0.url == 0x020000 && $0.available }.map { Double($0.value) * journal.speedScale }
         LiveTrip.shared.update(trip: journal.active, running: connected && journal.tripRunning, speedKmh: speed)
         #endif
     }
@@ -321,6 +327,12 @@ final class DongleModel: ObservableObject {
     func setCar(_ settings: CarSettings) {
         guard let trips else { return }
         trips.setCarSettings(settings: settings)
+        journal = Self.snapshot(trips)
+    }
+
+    /// Stores what the receipt of a refuel says.
+    func setReceipt(_ refuel: RefuelRecord, litres: Double?, cost: Double?, full: Bool) {
+        guard let trips, trips.setRefuelReceipt(timeMs: refuel.timeMs, litres: litres, cost: cost, full: full) else { return }
         journal = Self.snapshot(trips)
     }
 
@@ -502,7 +514,8 @@ final class DongleModel: ObservableObject {
     private nonisolated static func snapshot(_ j: TripJournal) -> JournalSnapshot {
         JournalSnapshot(active: j.activeTrip(), trips: j.trips(), refuels: j.refuels(), totals: j.totals(),
                         last: j.lastValues(), tripRunning: j.tripRunning(), parked: j.parked(),
-                        car: j.carSettings(), fuelFraction: j.fuelFraction(), service: j.serviceDue(nowMs: nowMs()))
+                        car: j.carSettings(), fuelFraction: j.fuelFraction(), service: j.serviceDue(nowMs: nowMs()),
+                        speedFactor: j.speedFactor(), speedScale: j.speedScale(), measured: j.measuredConsumption())
     }
 
     // MARK: the session thread

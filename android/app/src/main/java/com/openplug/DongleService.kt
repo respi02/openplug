@@ -95,7 +95,7 @@ class DongleService : Service() {
                     is LinkState.Connected -> if (trip != null) {
                         val speed = Session.readings.value.firstOrNull { it.url == SPEED_URL && it.available }
                         val parts = buildList {
-                            speed?.let { add("${number(it.value.toDouble(), 0)} km/h") }
+                            speed?.let { add("${number(it.value.toDouble() * journal.speedScale, 0)} km/h") }
                             add(duration(trip.movingS))
                             trip.consumptionLPer100km?.let { add("${number(it, 1)} l/100 km") }
                         }

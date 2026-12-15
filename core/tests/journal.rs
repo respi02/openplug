@@ -2,7 +2,8 @@
 
 use openplug_core::dongle::{state, DataElement};
 use openplug_core::journal::{
-    fill_holes, fuel_and_air, short_term_consumption, Journal, Sample, SAMPLE_EVERY_MS, TRIP_FINISH_AFTER_MS,
+    fill_holes, fuel_and_air, short_term_consumption, speed_factor, CarProfile, Journal, Sample, TrackPoint, SAMPLE_EVERY_MS,
+    TRIP_FINISH_AFTER_MS,
 };
 
 const SPEED: u32 = 0x0002_0000;
@@ -368,15 +369,15 @@ fn the_tank_size_and_service_interval_give_a_level_and_a_reminder() {
     assert_eq!(j.fuel_fraction(), None, "no tank size yet");
     assert_eq!(j.service_status(t), None, "no interval yet");
 
-    j.set_profile(CarProfile { tank_l: Some(50.0), service_every_km: Some(15_000.0), service_every_days: Some(365) });
+    j.set_profile(CarProfile { tank_l: Some(50.0), service_every_km: Some(15_000.0), service_every_days: Some(365), ..Default::default() });
     assert_eq!(j.fuel_fraction(), Some(0.75));
     let s = j.service_status(t + 10 * DAY).unwrap();
     assert_eq!((s.km_left, s.days_left, s.read_ms), (Some(8_900.0), Some(176), t));
     assert!(!s.due_soon());
     assert!(j.service_status(t + 160 * DAY).unwrap().due_soon(), "the date comes first");
 
-    j.set_profile(CarProfile { tank_l: Some(-3.0), service_every_km: Some(6_500.0), service_every_days: Some(0) });
-    assert_eq!(j.profile(), CarProfile { tank_l: None, service_every_km: Some(6_500.0), service_every_days: None });
+    j.set_profile(CarProfile { tank_l: Some(-3.0), service_every_km: Some(6_500.0), service_every_days: Some(0), ..Default::default() });
+    assert_eq!(j.profile(), CarProfile { tank_l: None, service_every_km: Some(6_500.0), service_every_days: None, ..Default::default() });
     let s = j.service_status(t).unwrap();
     assert_eq!((s.km_left, s.days_left), (Some(400.0), None));
     assert!(s.due_soon());
@@ -573,4 +574,106 @@ fn the_consumption_follows_the_intake_air_once_the_tank_has_taught_it() {
     }
     // without a fuel per air, a car that reports the air shows nothing rather than guessing
     assert!(short_term_consumption(&trips[0], None).iter().all(Option::is_none));
+}
+
+/// Metres per degree of latitude (the journal's Earth radius).
+const M_PER_DEG: f64 = 6_371_000.0 * std::f64::consts::PI / 180.0;
+
+#[test]
+fn the_routes_tell_how_much_the_speedometer_reads_high() {
+    // the car shows 106 km/h while the positions say 100 km/h, a point every 2.5 s
+    let track = |points: u64| -> Vec<TrackPoint> {
+        (0..points)
+            .map(|i| {
+                let metres = 100.0 / 3.6 * 2.5 * i as f64;
+                TrackPoint(i * 2_500, 49.0 + metres / M_PER_DEG, 16.5, 106.0)
+            })
+            .collect()
+    };
+    let f = speed_factor(&[track(150)]).unwrap();
+    assert!((f - 1.06).abs() < 0.002, "{f}");
+    assert_eq!(speed_factor(&[track(50)]), None, "too little steady driving");
+    // slow or uneven driving says nothing
+    let mut slow = track(150);
+    slow.iter_mut().for_each(|p| p.3 = 30.0);
+    assert_eq!(speed_factor(&[slow]), None);
+}
+
+#[test]
+fn trips_and_totals_are_corrected_by_the_learnt_speedometer_error() {
+    let mut j = Journal::in_memory();
+    let mut t = 1_000_000;
+    j.on_connected(t);
+    // ten minutes at a true 100 km/h that the car shows as 106 km/h
+    for i in 0..600 {
+        j.on_values(&[el(SPEED, 106.0), el(RPM, 2000.0)], t);
+        j.on_position(49.0 + 100.0 / 3.6 * i as f64 / M_PER_DEG, 16.5, t);
+        t += 1000;
+    }
+    j.on_disconnected(t);
+    let trip = j.tick(t + TRIP_FINISH_AFTER_MS).expect("finished");
+    assert!((trip.distance_km - 17.67).abs() < 0.05, "kept as the car counted: {}", trip.distance_km);
+
+    let f = j.speed_factor().expect("learnt from the route");
+    assert!((f - 1.06).abs() < 0.005, "{f}");
+    assert!((j.totals().distance_km - 16.67).abs() < 0.1, "{}", j.totals().distance_km);
+    let scaled = trip.clone().scaled(j.speed_scale());
+    assert!((scaled.max_speed_kmh - 100.0).abs() < 0.5);
+    assert!((scaled.avg_speed_kmh() - 100.0).abs() < 0.5);
+
+    // the driver can turn the correction off
+    j.set_profile(CarProfile { correct_speed: Some(false), ..j.profile() });
+    assert_eq!(j.speed_scale(), 1.0);
+    assert!((j.totals().distance_km - 17.67).abs() < 0.05);
+}
+
+#[test]
+fn receipts_between_full_fill_ups_measure_the_consumption() {
+    let mut j = Journal::in_memory();
+    let mut t = 1_000_000;
+    // drives at 72 km/h taking in 20 g/s of air, then parks until the trip is over
+    let drive_air = |j: &mut Journal, t: &mut u64, seconds: u64, fuel_after: f32| {
+        for _ in 0..seconds {
+            j.on_values(&[el(SPEED, 72.0), el(RPM, 2000.0), el(AIR, 20.0)], *t);
+            *t += 1000;
+        }
+        j.on_values(&[el(FUEL, fuel_after)], *t);
+        j.on_disconnected(*t);
+        j.tick(*t + TRIP_FINISH_AFTER_MS).expect("finished");
+        *t += TRIP_FINISH_AFTER_MS + 1000;
+    };
+    j.on_connected(t);
+    j.on_values(&[el(ODO, 1000.0), el(FUEL, 10.0)], t);
+    drive_air(&mut j, &mut t, 600, 9.0);
+
+    // filled to the top: the car sees 40 l more, the receipt says 41.5 l
+    j.on_connected(t);
+    j.on_values(&[el(FUEL, 49.0), el(ODO, 1012.0)], t);
+    let first = j.refuels()[0].clone();
+    assert!((first.added_l - 40.0).abs() < 1e-6);
+    assert!(j.set_refuel_receipt(first.time_ms, Some(41.5), Some(1_700.0), true));
+    assert!(!j.set_refuel_receipt(first.time_ms + 1, Some(1.0), None, true), "no refuel then");
+    assert_eq!(j.refuels()[0].litres(), 41.5);
+    assert_eq!(j.measured(), None, "one full fill-up measures nothing yet");
+
+    // 36 km and 36 kg of air later, filled to the top again: 21 l at the pump
+    drive_air(&mut j, &mut t, 1800, 29.0);
+    j.on_connected(t);
+    j.on_values(&[el(FUEL, 49.0), el(ODO, 1048.0)], t);
+    let second = j.refuels()[1].clone();
+    assert_eq!(j.measured(), None, "the closing receipt is not entered yet");
+    j.set_refuel_receipt(second.time_ms, Some(21.0), None, true);
+
+    let m = j.measured().expect("one stretch");
+    assert_eq!(m.stretches, 1);
+    assert_eq!(m.litres, 21.0);
+    assert!((m.km - 36.0).abs() < 0.1, "{}", m.km);
+    assert!((m.air_kg - 36.0).abs() < 0.2, "{}", m.air_kg);
+    // the receipts now set the fuel per kg of air, not the tank level (21 l per 36 kg)
+    let k = j.fuel_per_air().unwrap();
+    assert!((k - 21.0 / 36.0).abs() < 0.005, "{k}");
+
+    // marked as not filled to the top, the stretch stays open
+    j.set_refuel_receipt(second.time_ms, Some(21.0), None, false);
+    assert_eq!(j.measured(), None, "no second full fill-up any more");
 }

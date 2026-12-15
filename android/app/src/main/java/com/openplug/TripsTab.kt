@@ -278,6 +278,6 @@ private fun RefuelRow(refuel: RefuelRecord) {
             val at = refuel.odometerKm?.let { " · at ${number(it, 0)} km" } ?: ""
             Text(time(refuel.timeMs) + at, style = MaterialTheme.typography.bodyMedium, color = colors.onSurfaceVariant)
         }
-        Text("+" + litres(refuel.addedL), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = colors.tertiary)
+        Text("+" + litres(refuel.litres), style = MaterialTheme.typography.titleMedium, fontWeight = FontWeight.SemiBold, color = colors.tertiary)
     }
 }

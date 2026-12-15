@@ -157,7 +157,7 @@ fn main() {
     let mut fuel = END_FUEL + total_km * L_PER_KM - REFUEL_L;
 
     let mut j = Journal::open(&out).expect("open the demo journal");
-    j.set_profile(CarProfile { tank_l: Some(50.0), service_every_km: Some(15_000.0), service_every_days: Some(730) });
+    j.set_profile(CarProfile { tank_l: Some(50.0), service_every_km: Some(15_000.0), service_every_days: Some(730), correct_speed: None });
 
     let mut last_end = 0;
     for d in &plan {

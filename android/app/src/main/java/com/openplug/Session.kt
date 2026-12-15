@@ -11,6 +11,7 @@ import com.openplug.core.DongleException
 import com.openplug.core.JournalException
 import com.openplug.core.JournalTotals
 import com.openplug.core.LastReading
+import com.openplug.core.MeasuredConsumption
 import com.openplug.core.ParkedAt
 import com.openplug.core.RoutePoint
 import com.openplug.core.TripSample
@@ -54,11 +55,17 @@ data class JournalSnapshot(
     /** Where the car was when the link last dropped. */
     val parked: ParkedAt? = null,
     /** What the driver entered about the car. */
-    val car: CarSettings = CarSettings(null, null, null),
+    val car: CarSettings = CarSettings(null, null, null, true),
     /** The fuel in the tank as a share of the tank, when the tank size is set. */
     val fuelFraction: Double? = null,
     /** How far off the next service is, when an interval is set. */
     val service: ServiceDue? = null,
+    /** How much the car's speed reads high, learnt from the routes (1.06 = 6 % high). */
+    val speedFactor: Double? = null,
+    /** What live speeds are multiplied by to show the true speed (the trips already are). */
+    val speedScale: Double = 1.0,
+    /** The consumption measured from the receipts between fill-ups to the top. */
+    val measured: MeasuredConsumption? = null,
 )
 
 /**
@@ -429,6 +436,11 @@ object Session {
         publishJournal()
     }
 
+    /** Stores what the receipt of a refuel says. */
+    fun setReceipt(refuel: RefuelRecord, litres: Double?, cost: Double?, full: Boolean) {
+        if (trips?.setRefuelReceipt(refuel.timeMs, litres, cost, full) == true) publishJournal()
+    }
+
     // ---- erasing everything ----
 
     private val _erasing = MutableStateFlow(false)
@@ -488,6 +500,7 @@ object Session {
         _journal.value = JournalSnapshot(
             j.activeTrip(), j.trips(), j.refuels(), j.totals(), j.lastValues(), j.tripRunning(), j.parked(),
             j.carSettings(), j.fuelFraction(), j.serviceDue(now()),
+            j.speedFactor(), j.speedScale(), j.measuredConsumption(),
         )
         if (_journal.value.trips.size != before) lookUpAddresses()
     }

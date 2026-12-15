@@ -25,10 +25,11 @@ extension DongleModel {
         return false
     }
 
-    /// A value to show: live while connected, otherwise the last one remembered.
+    /// A value to show: live while connected, otherwise the last one remembered. The
+    /// speed is corrected by the speedometer's error, as the trips are.
     func value(_ url: UInt32) -> (value: Double, precision: Int)? {
         if connected, let r = readings.first(where: { $0.url == url && $0.available }) {
-            return (Double(r.value), Int(r.precision))
+            return (Double(r.value) * (url == Url.speed ? journal.speedScale : 1), Int(r.precision))
         }
         if let l = journal.last.first(where: { $0.url == url }) {
             return (Double(l.value), Int(l.precision))
@@ -95,6 +96,7 @@ struct CarTab: View {
                          trip: model.journal.tripRunning ? model.journal.active : nil)
                 }
                 if let due = model.journal.service, due.soon { ServiceDueCard(due: due) }
+                if let refuel = ReceiptPrompt.pending(model) { ReceiptPrompt(refuel: refuel) }
                 tiles
                 if !connected {
                     if model.recordsRoutes, let parked = model.journal.parked { ParkedCard(parked: parked) }

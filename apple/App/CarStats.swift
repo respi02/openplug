@@ -58,6 +58,7 @@ private struct BigNumber: View {
 /// Fuel: the tank now, the consumption trip by trip, the fuel used and the refuels.
 struct FuelStats: View {
     @EnvironmentObject private var model: DongleModel
+    @State private var editing: RefuelRecord?
 
     var body: some View {
         let j = model.journal
@@ -99,6 +100,11 @@ struct FuelStats: View {
                         }
                     }
                     .padding(.top, 10)
+                    if let m = j.measured {
+                        Stat(number(m.lPer100km, 1) + " l/100 km",
+                             "measured at the pump: \(litres(m.litres)) over \(km(m.distanceKm))")
+                            .padding(.top, 12)
+                    }
                     if bars.count >= 2 {
                         Chart {
                             ForEach(Array(bars.enumerated()), id: \.offset) { i, trip in
@@ -116,7 +122,10 @@ struct FuelStats: View {
                         .chartYAxis { AxisMarks(position: .leading) }
                         .frame(height: 140)
                         .padding(.top, 14)
-                        Caption("The last \(bars.count) trips, oldest first; the line is the average. Worked out from the tank level, so short trips read coarse.")
+                        Caption("The last \(bars.count) trips, oldest first; the line is the average. Worked out from the air the engine takes in, "
+                                + (j.measured == nil
+                                    ? "calibrated by the tank level until two fill-ups to the top have their receipts."
+                                    : "calibrated by your receipts."))
                             .padding(.top, 8)
                     }
                 }
@@ -140,17 +149,30 @@ struct FuelStats: View {
                     ForEach(Array(j.refuels.enumerated()), id: \.element.timeMs) { i, r in
                         if i > 0 { Divider().overlay(Palette.line).padding(.vertical, 10) } else { Spacer().frame(height: 10) }
                         let previous = i + 1 < j.refuels.count ? j.refuels[i + 1].odometerKm : nil
-                        HStack {
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(date(r.timeMs).formatted(date: .abbreviated, time: .shortened)).fontWeight(.semibold)
-                                Text([r.odometerKm.map { "at " + number($0, 0) + " km" },
-                                      zip(r.odometerKm, previous).map { km($0 - $1) + " since the one before" }]
-                                    .compactMap { $0 }.joined(separator: " · "))
-                                    .font(.subheadline).foregroundStyle(Palette.quiet)
+                        Button { editing = r } label: {
+                            HStack {
+                                VStack(alignment: .leading, spacing: 2) {
+                                    Text(date(r.timeMs).formatted(date: .abbreviated, time: .shortened)).fontWeight(.semibold)
+                                    Text([r.odometerKm.map { "at " + number($0, 0) + " km" },
+                                          zip(r.odometerKm, previous).map { km($0 - $1) + " since the one before" },
+                                          r.full ? "to the top" : nil]
+                                        .compactMap { $0 }.joined(separator: " · "))
+                                        .font(.subheadline).foregroundStyle(Palette.quiet)
+                                }
+                                Spacer()
+                                VStack(alignment: .trailing, spacing: 2) {
+                                    Text("+" + litres(r.litres)).fontWeight(.semibold).foregroundStyle(Palette.amber).monospacedDigit()
+                                    Text(r.receiptL == nil ? "add receipt" : r.cost.map(money) ?? "receipt")
+                                        .font(.caption).foregroundStyle(r.receiptL == nil ? Palette.amber : Palette.quiet)
+                                }
                             }
-                            Spacer()
-                            Text("+" + litres(r.addedL)).fontWeight(.semibold).foregroundStyle(Palette.amber).monospacedDigit()
+                            .contentShape(Rectangle())
                         }
+                        .buttonStyle(.plain)
+                    }
+                    if !j.refuels.isEmpty {
+                        Caption("The car sees what goes in only up to the top of its level sender. Tap a refuel to enter the litres from the receipt.")
+                            .padding(.top, 12)
                     }
                 }
             }
@@ -158,6 +180,10 @@ struct FuelStats: View {
             .padding(.vertical, 16)
         }
         .background(Palette.ground)
+        .sheet(item: $editing) { RefuelEditor(refuel: $0) }
+        #if DEBUG
+        .onAppear { if CommandLine.arguments.contains("--receipt") { editing = model.journal.refuels.first } }
+        #endif
         .navigationTitle("Fuel")
         #if os(iOS)
         .navigationBarTitleDisplayMode(.inline)
@@ -265,5 +291,130 @@ struct OdometerStats: View {
         let these = trips.filter { $0.startMs >= ms(from) }
         let n = these.count
         return Stat(km(these.reduce(0) { $0 + $1.distanceKm }), label + "\n" + (n == 1 ? "1 trip" : "\(n) trips"))
+    }
+}
+
+// MARK: - receipts
+
+extension RefuelRecord: @retroactive Identifiable {
+    public var id: UInt64 { timeMs }
+}
+
+/// An amount in the phone's currency.
+func money(_ v: Double) -> String {
+    v.formatted(.currency(code: Locale.current.currency?.identifier ?? "EUR").precision(.fractionLength(0...2)))
+}
+
+/// A decimal number typed by the driver ("44,94" or "44.94"); nil when empty or not a number.
+func parseDecimal(_ text: String) -> Double? {
+    let digits = text.filter { !$0.isWhitespace }
+    if digits.isEmpty { return nil }
+    return (try? Double(digits, format: .number)) ?? Double(digits.replacingOccurrences(of: ",", with: "."))
+}
+
+/// What the receipt of a refuel says: the litres, what it cost, and whether the tank
+/// was filled to the top.
+struct RefuelEditor: View {
+    let refuel: RefuelRecord
+    @EnvironmentObject private var model: DongleModel
+    @Environment(\.dismiss) private var dismiss
+    @State private var litresText = ""
+    @State private var costText = ""
+    @State private var full = true
+
+    var body: some View {
+        NavigationStack {
+            Form {
+                Section {
+                    LabeledContent("Litres") {
+                        HStack {
+                            TextField(number(refuel.addedL, 2), text: $litresText).multilineTextAlignment(.trailing)
+                            Text("l").foregroundStyle(.secondary)
+                        }
+                        #if os(iOS)
+                        .keyboardType(.decimalPad)
+                        #endif
+                    }
+                    LabeledContent("Paid") {
+                        HStack {
+                            TextField("optional", text: $costText).multilineTextAlignment(.trailing)
+                            Text(Locale.current.currencySymbol ?? "").foregroundStyle(.secondary)
+                        }
+                        #if os(iOS)
+                        .keyboardType(.decimalPad)
+                        #endif
+                    }
+                    Toggle("Filled to the top", isOn: $full)
+                    if let l = parseDecimal(litresText), let c = parseDecimal(costText), l > 0 {
+                        LabeledContent("Per litre", value: money(c / l))
+                    }
+                } header: {
+                    Text(Date(timeIntervalSince1970: Double(refuel.timeMs) / 1000).formatted(date: .complete, time: .shortened))
+                } footer: {
+                    Text("The car saw about \(litres(refuel.addedL)) go in: its tank level misses what goes in above the top of its sender. "
+                        + "With the receipts of two fill-ups to the top, OpenPlug measures what the car really burnt in between "
+                        + "and calibrates the consumption of every trip by it.")
+                }
+            }
+            #if os(macOS)
+            .formStyle(.grouped)
+            #endif
+            .navigationTitle("Refuel")
+            #if os(iOS)
+            .navigationBarTitleDisplayMode(.inline)
+            #endif
+            .toolbar {
+                ToolbarItem(placement: .cancellationAction) { Button("Cancel") { dismiss() } }
+                ToolbarItem(placement: .confirmationAction) {
+                    Button("Save") {
+                        model.setReceipt(refuel, litres: parseDecimal(litresText), cost: parseDecimal(costText), full: full)
+                        dismiss()
+                    }
+                }
+            }
+            .onAppear {
+                let plain = { (v: Double) in v.formatted(.number.grouping(.never).precision(.fractionLength(0...2))) }
+                litresText = refuel.receiptL.map(plain) ?? ""
+                costText = refuel.cost.map(plain) ?? ""
+                full = refuel.receiptL == nil ? true : refuel.full
+            }
+        }
+    }
+}
+
+/// On the Car tab after a refuel: asks for the litres from the receipt.
+struct ReceiptPrompt: View {
+    let refuel: RefuelRecord
+    @State private var editing: RefuelRecord?
+
+    var body: some View {
+        Button { editing = refuel } label: {
+            Panel {
+                HStack(spacing: 12) {
+                    Image(systemName: "fuelpump")
+                        .font(.system(size: 15, weight: .semibold))
+                        .foregroundStyle(Palette.amber)
+                        .frame(width: 32, height: 32)
+                        .background(Palette.amberSoft, in: RoundedRectangle(cornerRadius: 10))
+                    VStack(alignment: .leading, spacing: 2) {
+                        Text("Refuelled " + date(refuel.timeMs).formatted(.relative(presentation: .named)))
+                            .fontWeight(.semibold)
+                        Text("About \(litres(refuel.addedL)) by the tank level. Add the receipt for the exact litres.")
+                            .font(.subheadline).foregroundStyle(Palette.quiet)
+                    }
+                    Spacer(minLength: 0)
+                    Image(systemName: "chevron.right").foregroundStyle(Palette.quiet)
+                }
+            }
+        }
+        .buttonStyle(.plain)
+        .sheet(item: $editing) { RefuelEditor(refuel: $0) }
+    }
+
+    /// The latest refuel, while it is recent and its receipt is missing.
+    @MainActor static func pending(_ model: DongleModel) -> RefuelRecord? {
+        guard let r = model.journal.refuels.first, r.receiptL == nil,
+              Date().timeIntervalSince(date(r.timeMs)) < 14 * 86_400 else { return nil }
+        return r
     }
 }

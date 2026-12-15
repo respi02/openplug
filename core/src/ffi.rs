@@ -166,7 +166,7 @@ fn elements(readings: &[Reading]) -> Vec<dongle::DataElement> {
 
 // ---- trip and refuel journal ----
 
-use crate::journal::{CarProfile, Journal, Refuel, Sample, ServiceStatus, Span, Totals, Trip, TripKind};
+use crate::journal::{scale_samples, CarProfile, Journal, Refuel, Sample, ServiceStatus, Span, Totals, Trip, TripKind};
 
 #[derive(Debug, thiserror::Error, uniffi::Error)]
 #[uniffi(flat_error)]
@@ -238,8 +238,11 @@ pub struct TripSample {
 }
 
 impl TripSample {
-    fn series(samples: &[Sample], fuel_per_air: Option<f64>) -> Vec<Self> {
-        let consumption = crate::journal::short_term_consumption(samples, fuel_per_air);
+    /// `scale` as for [`Journal::speed_scale`].
+    fn series(samples: &[Sample], fuel_per_air: Option<f64>, scale: f64) -> Vec<Self> {
+        let mut samples = samples.to_vec();
+        scale_samples(&mut samples, scale);
+        let consumption = crate::journal::short_term_consumption(&samples, fuel_per_air);
         samples
             .iter()
             .zip(consumption)
@@ -264,11 +267,19 @@ pub struct CarSettings {
     pub tank_l: Option<f64>,
     pub service_every_km: Option<f64>,
     pub service_every_days: Option<u32>,
+    /// Correct speeds and distances by the speedometer's error learnt from the routes
+    /// ([`TripJournal::speed_factor`]).
+    pub correct_speed: bool,
 }
 
 impl From<CarProfile> for CarSettings {
     fn from(p: CarProfile) -> Self {
-        Self { tank_l: p.tank_l, service_every_km: p.service_every_km, service_every_days: p.service_every_days }
+        Self {
+            tank_l: p.tank_l,
+            service_every_km: p.service_every_km,
+            service_every_days: p.service_every_days,
+            correct_speed: p.corrects_speed(),
+        }
     }
 }
 
@@ -320,8 +331,9 @@ pub struct ParkedAt {
 }
 
 impl TripRecord {
-    /// `fuel_per_air` as for [`Trip::fuel_l`].
-    fn new(t: Trip, fuel_per_air: Option<f64>) -> Self {
+    /// `fuel_per_air` as for [`Trip::fuel_l`], `scale` as for [`Journal::speed_scale`].
+    fn new(t: Trip, fuel_per_air: Option<f64>, scale: f64) -> Self {
+        let t = t.scaled(scale);
         Self {
             avg_speed_kmh: t.avg_speed_kmh(),
             consumption_l_per_100km: t.consumption_l_per_100km(fuel_per_air),
@@ -351,22 +363,46 @@ impl TripRecord {
 #[derive(Debug, Clone, PartialEq, uniffi::Record)]
 pub struct RefuelRecord {
     pub time_ms: u64,
+    /// What went in: from the receipt where entered, else the rise of the tank level.
+    pub litres: f64,
+    /// The rise of the tank level the car reported (short when the tank was filled to
+    /// the top).
     pub added_l: f64,
     pub fuel_after_l: f64,
     pub odometer_km: Option<f64>,
     pub position: Option<GeoPoint>,
+    /// From the receipt, as the driver entered it.
+    pub receipt_l: Option<f64>,
+    pub cost: Option<f64>,
+    /// Filled to the top.
+    pub full: bool,
 }
 
 impl From<&Refuel> for RefuelRecord {
     fn from(r: &Refuel) -> Self {
         Self {
             time_ms: r.time_ms,
+            litres: r.litres(),
             added_l: r.added_l,
             fuel_after_l: r.fuel_after_l,
             odometer_km: r.odometer_km,
             position: r.pos.map(GeoPoint::from),
+            receipt_l: r.receipt_l,
+            cost: r.cost,
+            full: r.full,
         }
     }
+}
+
+/// The consumption measured at the pump, between fill-ups to the top.
+#[derive(Debug, Clone, Copy, PartialEq, uniffi::Record)]
+pub struct MeasuredConsumption {
+    pub l_per_100km: f64,
+    pub litres: f64,
+    /// The road over the measured stretches (corrected as the trips are).
+    pub distance_km: f64,
+    /// How many stretches between full fill-ups.
+    pub stretches: u32,
 }
 
 /// A remembered value: what a data object last read, and when.
@@ -429,25 +465,58 @@ impl TripJournal {
     pub fn tick(&self, now_ms: u64) -> Option<TripRecord> {
         let mut j = self.inner.lock().unwrap();
         let trip = j.tick(now_ms)?;
-        Some(TripRecord::new(trip, j.fuel_per_air()))
+        Some(TripRecord::new(trip, j.fuel_per_air(), j.speed_scale()))
     }
 
     /// Finished trips, newest first.
     pub fn trips(&self) -> Vec<TripRecord> {
         let j = self.inner.lock().unwrap();
-        let k = j.fuel_per_air();
-        j.trips().iter().rev().map(|t| TripRecord::new(t.clone(), k)).collect()
+        let (k, scale) = (j.fuel_per_air(), j.speed_scale());
+        j.trips().iter().rev().map(|t| TripRecord::new(t.clone(), k, scale)).collect()
     }
 
     /// The trip in progress (running or paused), if any.
     pub fn active_trip(&self) -> Option<TripRecord> {
         let j = self.inner.lock().unwrap();
-        j.active_trip().map(|t| TripRecord::new(t, j.fuel_per_air()))
+        j.active_trip().map(|t| TripRecord::new(t, j.fuel_per_air(), j.speed_scale()))
     }
 
     /// Detected refuels, newest first.
     pub fn refuels(&self) -> Vec<RefuelRecord> {
         self.inner.lock().unwrap().refuels().iter().rev().map(RefuelRecord::from).collect()
+    }
+
+    /// Stores what the receipt of the refuel at `time_ms` says (`None` clears a value);
+    /// false if there is no such refuel.
+    pub fn set_refuel_receipt(&self, time_ms: u64, litres: Option<f64>, cost: Option<f64>, full: bool) -> bool {
+        self.inner.lock().unwrap().set_refuel_receipt(time_ms, litres, cost, full)
+    }
+
+    /// The consumption measured from the receipts between fill-ups to the top; `None`
+    /// until there are two such fill-ups with the receipt of the later one entered.
+    pub fn measured_consumption(&self) -> Option<MeasuredConsumption> {
+        let j = self.inner.lock().unwrap();
+        let m = j.measured()?;
+        let km = m.km * j.speed_scale();
+        (km > 0.0).then(|| MeasuredConsumption {
+            l_per_100km: m.litres / km * 100.0,
+            litres: m.litres,
+            distance_km: km,
+            stretches: m.stretches,
+        })
+    }
+
+    /// How much the car's speed reads high (1.06 = 6 % more than the true speed),
+    /// learnt from the routes; `None` until enough driving was recorded with positions.
+    pub fn speed_factor(&self) -> Option<f64> {
+        self.inner.lock().unwrap().speed_factor()
+    }
+
+    /// What the app multiplies live speed readings by to show the true speed, as the
+    /// journal does with the trips: 1 while the factor is unknown or the correction is
+    /// off.
+    pub fn speed_scale(&self) -> f64 {
+        self.inner.lock().unwrap().speed_scale()
     }
 
     pub fn totals(&self) -> JournalTotals {
@@ -484,12 +553,11 @@ impl TripJournal {
 
     /// The route of the trip that started at `start_ms`; empty if none was recorded.
     pub fn track(&self, start_ms: u64) -> Vec<RoutePoint> {
-        self.inner
-            .lock()
-            .unwrap()
-            .track(start_ms)
+        let j = self.inner.lock().unwrap();
+        let scale = j.speed_scale() as f32;
+        j.track(start_ms)
             .into_iter()
-            .map(|p| RoutePoint { time_ms: p.0, lat: p.1, lon: p.2, speed_kmh: p.3 })
+            .map(|p| RoutePoint { time_ms: p.0, lat: p.1, lon: p.2, speed_kmh: p.3 * scale })
             .collect()
     }
 
@@ -497,7 +565,7 @@ impl TripJournal {
     /// consumption along it; empty for trips recorded before series were kept.
     pub fn samples(&self, start_ms: u64) -> Vec<TripSample> {
         let j = self.inner.lock().unwrap();
-        TripSample::series(&j.samples(start_ms), j.fuel_per_air())
+        TripSample::series(&j.samples(start_ms), j.fuel_per_air(), j.speed_scale())
     }
 
     /// Where the car was when the link last dropped.
@@ -540,6 +608,7 @@ impl TripJournal {
             tank_l: settings.tank_l,
             service_every_km: settings.service_every_km,
             service_every_days: settings.service_every_days,
+            correct_speed: Some(settings.correct_speed),
         });
     }
 

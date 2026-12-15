@@ -76,8 +76,9 @@ internal class CarValues(connected: Boolean, readings: List<com.openplug.core.Re
     private val live = if (connected) readings.filter { it.available }.associateBy { it.url } else emptyMap()
     private val last = journal.last.associateBy { it.url }
 
+    /** The speed is corrected by the speedometer's error, as the trips are. */
     fun shown(url: UInt): Shown? =
-        live[url]?.let { Shown(it.value.toDouble(), it.precision.toInt(), null) }
+        live[url]?.let { Shown(it.value.toDouble() * (if (url == Url.SPEED) journal.speedScale else 1.0), it.precision.toInt(), null) }
             ?: last[url]?.let { Shown(it.value.toDouble(), it.precision.toInt(), it.timeMs.toLong()) }
 
     fun text(url: UInt, unit: String, decimals: Int? = null): String? =
@@ -192,6 +193,7 @@ private fun CarScreen(onSetUp: () -> Unit, onOpen: (String) -> Unit) {
         }
 
         journal.service?.takeIf { it.soon }?.let { ServiceDueCard(it) }
+        pendingReceipt(journal)?.let { ReceiptPrompt(it) }
 
         val fuel = shown(Url.FUEL)
         val odometer = text(Url.ODOMETER, "", 0)

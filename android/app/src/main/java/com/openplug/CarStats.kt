@@ -2,6 +2,15 @@ package com.openplug
 
 import android.text.format.DateUtils
 import androidx.compose.foundation.Canvas
+import androidx.compose.foundation.clickable
+import androidx.compose.foundation.text.KeyboardOptions
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.OutlinedTextField
+import androidx.compose.material3.Switch
+import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
+import androidx.compose.runtime.setValue
+import androidx.compose.ui.text.input.KeyboardType
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Column
 import androidx.compose.foundation.layout.PaddingValues
@@ -29,6 +38,7 @@ import androidx.compose.ui.text.font.FontWeight
 import androidx.compose.ui.unit.dp
 import androidx.compose.ui.unit.sp
 import androidx.lifecycle.compose.collectAsStateWithLifecycle
+import com.openplug.core.RefuelRecord
 import com.openplug.core.TripRecord
 import java.time.DayOfWeek
 import java.time.LocalDate
@@ -126,6 +136,8 @@ fun FuelStats(onBack: () -> Unit) {
     val average = consumption(journal.trips)
     // the last 20 trips with a consumption, oldest first
     val bars = journal.trips.filter { it.consumptionLPer100km != null }.take(20).reversed()
+    var editing by remember { mutableStateOf<RefuelRecord?>(null) }
+    editing?.let { RefuelEditor(it, onDone = { editing = null }) }
 
     Screen("Fuel", onBack) {
         Panel {
@@ -166,10 +178,23 @@ fun FuelStats(onBack: () -> Unit) {
                 )
                 values.shown(Url.CAR_AVERAGE)?.let { Stat(number(it.value, 1), "car's trip computer", Modifier.weight(1f)) }
             }
+            journal.measured?.let { m ->
+                Row(Modifier.padding(top = 12.dp)) {
+                    Stat(
+                        number(m.lPer100km, 1) + " l/100 km",
+                        "measured at the pump: ${litres(m.litres)} over ${km(m.distanceKm)}", Modifier.weight(1f),
+                    )
+                }
+            }
             if (bars.size >= 2) {
                 Bars(bars.map { it.consumptionLPer100km ?: 0.0 }, average, Modifier.fillMaxWidth().padding(top = 14.dp))
                 Caption(
-                    "The last ${bars.size} trips, oldest first; the line is the average. Worked out from the tank level, so short trips read coarse.",
+                    "The last ${bars.size} trips, oldest first; the line is the average. Worked out from the air the engine takes in, " +
+                        if (journal.measured == null) {
+                            "calibrated by the tank level until two fill-ups to the top have their receipts."
+                        } else {
+                            "calibrated by your receipts."
+                        },
                     Modifier.padding(top = 8.dp),
                 )
             }
@@ -195,7 +220,10 @@ fun FuelStats(onBack: () -> Unit) {
             journal.refuels.forEachIndexed { i, r ->
                 if (i > 0) HorizontalDivider(Modifier.padding(vertical = 10.dp), color = MaterialTheme.colorScheme.outlineVariant)
                 val previous = journal.refuels.getOrNull(i + 1)?.odometerKm
-                Row(Modifier.padding(top = if (i == 0) 10.dp else 0.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                Row(
+                    Modifier.padding(top = if (i == 0) 10.dp else 0.dp).clickable { editing = r },
+                    verticalAlignment = androidx.compose.ui.Alignment.CenterVertically,
+                ) {
                     Column(Modifier.weight(1f)) {
                         Text(
                             DateUtils.formatDateTime(
@@ -207,15 +235,126 @@ fun FuelStats(onBack: () -> Unit) {
                         val details = listOfNotNull(
                             r.odometerKm?.let { "at " + number(it, 0) + " km" },
                             if (r.odometerKm != null && previous != null) km(r.odometerKm!! - previous) + " since the one before" else null,
+                            if (r.full) "to the top" else null,
                         )
                         if (details.isNotEmpty()) {
                             Text(details.joinToString(" · "), style = MaterialTheme.typography.bodyMedium, color = MaterialTheme.colorScheme.onSurfaceVariant)
                         }
                     }
-                    Text("+" + litres(r.addedL), fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.tertiary)
+                    Column(horizontalAlignment = androidx.compose.ui.Alignment.End) {
+                        Text("+" + litres(r.litres), fontWeight = FontWeight.SemiBold, color = MaterialTheme.colorScheme.tertiary)
+                        Text(
+                            if (r.receiptL == null) "add receipt" else r.cost?.let(::money) ?: "receipt",
+                            style = MaterialTheme.typography.bodySmall,
+                            color = if (r.receiptL == null) MaterialTheme.colorScheme.tertiary else MaterialTheme.colorScheme.onSurfaceVariant,
+                        )
+                    }
                 }
             }
+            if (journal.refuels.isNotEmpty()) {
+                Caption(
+                    "The car sees what goes in only up to the top of its level sender. Tap a refuel to enter the litres from the receipt.",
+                    Modifier.padding(top = 12.dp),
+                )
+            }
         }
+    }
+}
+
+// ---- receipts ----
+
+/** An amount in the phone's currency. */
+fun money(v: Double): String = java.text.NumberFormat.getCurrencyInstance().format(v)
+
+/** A decimal number typed by the driver ("44,94" or "44.94"); null when empty or not a number. */
+fun parseDecimal(text: String): Double? = text.filterNot { it.isWhitespace() }.replace(',', '.').toDoubleOrNull()
+
+/** What the receipt of a refuel says: the litres, what it cost, and whether the tank was filled to the top. */
+@Composable
+fun RefuelEditor(refuel: RefuelRecord, onDone: () -> Unit) {
+    fun plain(v: Double?) = v?.let { if (it % 1.0 == 0.0) it.toLong().toString() else it.toString() } ?: ""
+    var litresText by remember(refuel.timeMs) { mutableStateOf(plain(refuel.receiptL)) }
+    var costText by remember(refuel.timeMs) { mutableStateOf(plain(refuel.cost)) }
+    var full by remember(refuel.timeMs) { mutableStateOf(refuel.receiptL == null || refuel.full) }
+    val context = LocalContext.current
+    AlertDialog(
+        onDismissRequest = onDone,
+        title = {
+            Text(
+                "Refuel, " + DateUtils.formatDateTime(
+                    context, refuel.timeMs.toLong(),
+                    DateUtils.FORMAT_SHOW_DATE or DateUtils.FORMAT_SHOW_TIME or DateUtils.FORMAT_ABBREV_MONTH,
+                ),
+            )
+        },
+        text = {
+            Column {
+                OutlinedTextField(
+                    value = litresText,
+                    onValueChange = { litresText = it },
+                    label = { Text("Litres") },
+                    placeholder = { Text(number(refuel.addedL, 2)) },
+                    suffix = { Text("l") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    modifier = Modifier.fillMaxWidth(),
+                )
+                OutlinedTextField(
+                    value = costText,
+                    onValueChange = { costText = it },
+                    label = { Text("Paid (optional)") },
+                    singleLine = true,
+                    keyboardOptions = KeyboardOptions(keyboardType = KeyboardType.Decimal),
+                    modifier = Modifier.fillMaxWidth().padding(top = 8.dp),
+                )
+                Row(Modifier.padding(top = 12.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
+                    Text("Filled to the top", Modifier.weight(1f))
+                    Switch(checked = full, onCheckedChange = { full = it })
+                }
+                val l = parseDecimal(litresText)
+                val c = parseDecimal(costText)
+                if (l != null && c != null && l > 0) Caption("${money(c / l)} per litre", Modifier.padding(top = 8.dp))
+                Text(
+                    "The car saw about ${litres(refuel.addedL)} go in: its tank level misses what goes in above the top of its sender. " +
+                        "With the receipts of two fill-ups to the top, OpenPlug measures what the car really burnt in between " +
+                        "and calibrates the consumption of every trip by it.",
+                    Modifier.padding(top = 12.dp),
+                    style = MaterialTheme.typography.bodySmall,
+                    color = MaterialTheme.colorScheme.onSurfaceVariant,
+                )
+            }
+        },
+        confirmButton = {
+            TextButton(onClick = {
+                Session.setReceipt(refuel, parseDecimal(litresText), parseDecimal(costText), full)
+                onDone()
+            }) { Text("Save") }
+        },
+        dismissButton = { TextButton(onClick = onDone) { Text("Cancel") } },
+    )
+}
+
+/** The latest refuel, while it is recent and its receipt is missing. */
+fun pendingReceipt(journal: JournalSnapshot): RefuelRecord? =
+    journal.refuels.firstOrNull()?.takeIf {
+        it.receiptL == null && System.currentTimeMillis() - it.timeMs.toLong() < 14 * 86_400_000L
+    }
+
+/** On the Car tab after a refuel: asks for the litres from the receipt. */
+@Composable
+fun ReceiptPrompt(refuel: RefuelRecord) {
+    var editing by remember { mutableStateOf(false) }
+    if (editing) RefuelEditor(refuel, onDone = { editing = false })
+    Panel(Modifier.clickable { editing = true }) {
+        Text(
+            "Refuelled " + DateUtils.getRelativeTimeSpanString(refuel.timeMs.toLong()),
+            fontWeight = FontWeight.SemiBold,
+        )
+        Text(
+            "About ${litres(refuel.addedL)} by the tank level. Add the receipt for the exact litres.",
+            style = MaterialTheme.typography.bodyMedium,
+            color = MaterialTheme.colorScheme.onSurfaceVariant,
+        )
     }
 }
 

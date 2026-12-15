@@ -336,11 +336,12 @@ private fun CarSection() {
     var tank by rememberSaveable { mutableStateOf(plain(car.tankL)) }
     var everyKm by rememberSaveable { mutableStateOf(plain(car.serviceEveryKm)) }
     val months = car.serviceEveryDays?.let { Math.round(it.toDouble() / 30.4375).toInt() } ?: 0
+    val correctSpeed = car.correctSpeed
 
     fun parse(text: String): Double? = text.filterNot { it.isWhitespace() }.replace(',', '.').toDoubleOrNull()
-    fun save(tankText: String = tank, kmText: String = everyKm, everyMonths: Int = months) {
+    fun save(tankText: String = tank, kmText: String = everyKm, everyMonths: Int = months, correct: Boolean = correctSpeed) {
         val days = if (everyMonths > 0) Math.round(everyMonths * 30.4375).toUInt() else null
-        val settings = CarSettings(parse(tankText), parse(kmText), days)
+        val settings = CarSettings(parse(tankText), parse(kmText), days, correct)
         if (settings != journal.car) Session.setCar(settings)
     }
 
@@ -374,6 +375,20 @@ private fun CarSection() {
                 icon = {},
             ) { Text(label) }
         }
+    }
+    Row(Modifier.padding(top = 16.dp), verticalAlignment = Alignment.CenterVertically) {
+        Column(Modifier.weight(1f)) {
+            Text("Correct speed and distance")
+            Text(
+                journal.speedFactor?.let {
+                    "Your car shows ${number((it - 1) * 100, 1)} % more than it drives, measured with GPS on your trips. " +
+                        "Speedometers must never show less than the true speed, so they show more."
+                } ?: "Learnt with GPS once \"Record routes\" has been on for some steady driving. Speedometers must never show less than the true speed, so they show a few percent more.",
+                style = MaterialTheme.typography.bodyMedium,
+                color = MaterialTheme.colorScheme.onSurfaceVariant,
+            )
+        }
+        Switch(checked = correctSpeed, onCheckedChange = { save(correct = it) }, Modifier.padding(start = 12.dp))
     }
 }
 
