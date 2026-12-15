@@ -26,6 +26,13 @@ private enum Entry: Identifiable {
 struct TripsTab: View {
     @EnvironmentObject private var model: DongleModel
     @State private var period = 1
+    @State private var filter = TripFilter.all
+    /// Picking trips for the actions in the selection bar.
+    @State private var selecting = false
+    @State private var selected: Set<UInt64> = []
+    @State private var confirmDelete = false
+    /// The trips whose tags are being edited from a row's menu.
+    @State private var tagging: [UInt64]?
 
     var body: AnyView {
         let calendar = Calendar.current
@@ -40,11 +47,14 @@ struct TripsTab: View {
         }()
         let fromMs = UInt64(from.timeIntervalSince1970 * 1000)
         let j = model.journal
-        let trips = j.trips.filter { $0.startMs >= fromMs }
-        let entries: [Entry] = ((j.active.map { [Entry.trip($0, running: true)] } ?? [])
+        let inPeriod = j.trips.filter { $0.startMs >= fromMs }
+        let trips = inPeriod.filter(filter.matches)
+        let filtered = filter != .all
+        let entries: [Entry] = ((filtered ? [] : j.active.map { [Entry.trip($0, running: true)] } ?? [])
             + trips.map { Entry.trip($0, running: false) }
-            + j.refuels.filter { $0.timeMs >= fromMs }.map(Entry.refuel))
+            + (filtered ? [] : j.refuels.filter { $0.timeMs >= fromMs }.map(Entry.refuel)))
             .sorted { $0.timeMs > $1.timeMs }
+        let usedTags = j.tags.filter { tag in inPeriod.contains { $0.tags.contains(tag) } }
         let days = Dictionary(grouping: entries, by: \.day).sorted { $0.key > $1.key }
 
         #if DEBUG
@@ -56,7 +66,17 @@ struct TripsTab: View {
         return AnyView(NavigationStack {
         ScrollView {
             LazyVStack(alignment: .leading, spacing: 14) {
-                ScreenTitle("Trips")
+                HStack {
+                    ScreenTitle("Trips")
+                    Spacer()
+                    if !j.trips.isEmpty {
+                        Button(selecting ? "Done" : "Select") {
+                            selecting.toggle()
+                            selected = []
+                        }
+                        .fontWeight(.semibold)
+                    }
+                }
                 if let problem = model.journalProblem {
                     Text("Trips are not being recorded: \(problem)").foregroundStyle(.red)
                 }
@@ -67,7 +87,24 @@ struct TripsTab: View {
                 }
                 .pickerStyle(.segmented)
 
-                Summary(trips: trips)
+                if !usedTags.isEmpty || inPeriod.contains(where: { $0.kind == .unset }) {
+                    FilterChips(filter: $filter, tags: usedTags, hasUnfiled: inPeriod.contains { $0.kind == .unset })
+                }
+
+                if selecting {
+                    let visible = Set(trips.map(\.startMs))
+                    HStack {
+                        Text(selected.isEmpty ? "Tap trips to select them" : "\(selected.count) selected")
+                            .font(.subheadline.weight(.semibold))
+                        Spacer()
+                        Button(visible.isSubset(of: selected) && !visible.isEmpty ? "Deselect all" : "Select all") {
+                            selected = visible.isSubset(of: selected) ? selected.subtracting(visible) : selected.union(visible)
+                        }
+                        .font(.subheadline.weight(.semibold))
+                    }
+                } else {
+                    Summary(trips: trips)
+                }
 
                 if entries.isEmpty {
                     Text("No trips in this period. A trip starts when the car moves while OpenPlug is connected, and ends 15 minutes after the connection drops.")
@@ -81,12 +118,7 @@ struct TripsTab: View {
                                 if i > 0 { Divider().overlay(Palette.line).padding(.vertical, 12) }
                                 switch entry {
                                 case .trip(let trip, let running):
-                                    NavigationLink {
-                                        TripDetail(trip: trip)
-                                    } label: {
-                                        TripRow(trip: trip, running: running)
-                                    }
-                                    .buttonStyle(.plain)
+                                    tripRow(trip, running: running)
                                 case .refuel(let refuel): RefuelRow(refuel: refuel)
                                 }
                             }
@@ -98,10 +130,69 @@ struct TripsTab: View {
             .padding(.vertical, 16)
         }
         .background(Palette.ground)
+        .safeAreaInset(edge: .bottom) {
+            if selecting {
+                SelectionBar(starts: Array(selected)) { confirmDelete = true }
+            }
+        }
+        .confirmationDialog(selected.count == 1 ? "Delete this trip and its route?" : "Delete \(selected.count) trips and their routes?",
+                            isPresented: $confirmDelete, titleVisibility: .visible) {
+            Button("Delete", role: .destructive) {
+                model.deleteTrips(Array(selected))
+                selected = []
+            }
+        }
+        .sheet(isPresented: Binding(get: { tagging != nil }, set: { if !$0 { tagging = nil } })) {
+            TagPicker(starts: tagging ?? [])
+        }
+        #if DEBUG
+        .onAppear {
+            // `--select` / `--tags`: the selection with the three newest trips (scripted checks)
+            guard CommandLine.arguments.contains("--select") || CommandLine.arguments.contains("--tags") else { return }
+            selecting = true
+            selected = Set(model.journal.trips.prefix(3).map(\.startMs))
+            if CommandLine.arguments.contains("--tags") { tagging = Array(selected) }
+        }
+        #endif
+        .onChange(of: period) { selected = [] }
+        .onChange(of: filter) { selected = [] }
         #if os(iOS)
         .toolbar(.hidden, for: .navigationBar)
         #endif
         })
+    }
+
+    /// A trip in the log: opens its details, or (while selecting) is picked; a long
+    /// press offers the actions for it alone.
+    @ViewBuilder private func tripRow(_ trip: TripRecord, running: Bool) -> some View {
+        if selecting {
+            Button {
+                if running { return }
+                if selected.contains(trip.startMs) { selected.remove(trip.startMs) } else { selected.insert(trip.startMs) }
+            } label: {
+                TripRow(trip: trip, running: running, selected: running ? nil : selected.contains(trip.startMs))
+            }
+            .buttonStyle(.plain)
+            .opacity(running ? 0.5 : 1)
+        } else {
+            NavigationLink {
+                TripDetail(trip: trip)
+            } label: {
+                TripRow(trip: trip, running: running)
+            }
+            .buttonStyle(.plain)
+            .contextMenu {
+                if !running {
+                    Button { selecting = true; selected = [trip.startMs] } label: { Label("Select", systemImage: "checkmark.circle") }
+                    Button { model.setKind([trip.startMs], .business) } label: { Label("Business", systemImage: "briefcase") }
+                    Button { model.setKind([trip.startMs], .private) } label: { Label("Private", systemImage: "house") }
+                    Button { tagging = [trip.startMs] } label: { Label("Tags…", systemImage: "tag") }
+                    Button(role: .destructive) { selected = [trip.startMs]; confirmDelete = true } label: {
+                        Label("Delete", systemImage: "trash")
+                    }
+                }
+            }
+        }
     }
 
     private func label(_ day: Date, today: Date) -> String {
@@ -154,9 +245,17 @@ private struct Summary: View {
 private struct TripRow: View {
     let trip: TripRecord
     let running: Bool
+    /// While selecting: whether the trip is picked (nil when it cannot be).
+    var selected: Bool?
 
     var body: some View {
         HStack {
+            if let selected {
+                Image(systemName: selected ? "checkmark.circle.fill" : "circle")
+                    .font(.system(size: 22))
+                    .foregroundStyle(selected ? Palette.accent : Palette.quiet)
+                    .padding(.trailing, 6)
+            }
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(clock(trip.startMs) + " – " + (running ? "now" : clock(trip.endMs))).fontWeight(.semibold)
@@ -167,10 +266,13 @@ private struct TripRow: View {
                 if !trip.note.isEmpty {
                     Text(trip.note).font(.subheadline).italic().foregroundStyle(Palette.quiet).lineLimit(2)
                 }
+                if !trip.tags.isEmpty { TagLine(tags: trip.tags) }
             }
             Spacer()
             Text(km(trip.distanceKm)).font(.system(size: 20, weight: .semibold, design: .rounded)).monospacedDigit()
-            Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(Palette.quiet)
+            if selected == nil {
+                Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(Palette.quiet)
+            }
         }
         .contentShape(Rectangle())
     }

@@ -77,6 +77,10 @@ pub const MEASURED_MIN_LITRES: f64 = 15.0;
 /// The consumption measured from the receipts covers this many of the latest stretches
 /// between full fill-ups.
 pub const MEASURED_STRETCHES: usize = 6;
+/// Tags every journal offers; the driver adds their own (see [`Journal::tags`]).
+pub const PREDEFINED_TAGS: [&str; 5] = ["Commute", "Errands", "Holiday", "Client", "Car service"];
+/// The longest tag, in characters.
+pub const MAX_TAG_CHARS: usize = 40;
 /// The speedometer's error is learnt from the routes of this many of the latest trips...
 pub const SPEED_FACTOR_TRIPS: usize = 40;
 /// ...from at least this many stretches of steady driving between route points...
@@ -503,6 +507,9 @@ pub struct Trip {
     pub kind: TripKind,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub note: String,
+    /// Tags the driver put on the trip (see [`Journal::tags`]).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
     /// Addresses of the start and end, looked up by the app from the positions.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub start_address: Option<String>,
@@ -769,6 +776,9 @@ struct Data {
     /// have been made up from their series (see [`fill_holes`]).
     #[serde(default)]
     distances_filled: bool,
+    /// Tags the driver created, oldest first (the predefined ones are not stored).
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    custom_tags: Vec<String>,
 }
 
 /// Which finished trips there are: their number and the latest one's start.
@@ -871,15 +881,22 @@ impl Journal {
 
     /// The finished trips as CSV (one row per trip, times in UTC, decimal points).
     pub fn export_csv(&self) -> String {
+        self.export_csv_of(None)
+    }
+
+    /// As [`Journal::export_csv`], for the trips that started at `starts` only (all
+    /// with `None`). Tags are joined with "; ".
+    pub fn export_csv_of(&self, starts: Option<&[u64]>) -> String {
         let mut out = String::from(
-            "start_utc,end_utc,distance_km,moving_min,avg_speed_kmh,max_speed_kmh,max_rpm,fuel_used_l,l_per_100km,end_odometer_km,type,start_address,end_address,note\n",
+            "start_utc,end_utc,distance_km,moving_min,avg_speed_kmh,max_speed_kmh,max_rpm,fuel_used_l,l_per_100km,end_odometer_km,type,start_address,end_address,note,tags\n",
         );
         let opt = |v: Option<f64>, digits: usize| v.map(|v| format!("{v:.digits$}")).unwrap_or_default();
         let k = self.fuel_per_air();
         let scale = self.speed_scale();
-        for t in self.data.trips.iter().map(|t| t.clone().scaled(scale)) {
+        let wanted = |t: &&Trip| starts.is_none_or(|s| s.contains(&t.start_ms));
+        for t in self.data.trips.iter().filter(wanted).map(|t| t.clone().scaled(scale)) {
             out += &format!(
-                "{},{},{:.2},{:.1},{:.1},{:.0},{:.0},{},{},{},{},{},{},{}\n",
+                "{},{},{:.2},{:.1},{:.1},{:.0},{:.0},{},{},{},{},{},{},{},{}\n",
                 iso_utc(t.start_ms),
                 iso_utc(t.end_ms),
                 t.distance_km,
@@ -894,6 +911,7 @@ impl Journal {
                 csv_field(t.start_address.as_deref().unwrap_or("")),
                 csv_field(t.end_address.as_deref().unwrap_or("")),
                 csv_field(&t.note),
+                csv_field(&t.tags.join("; ")),
             );
         }
         out
@@ -921,6 +939,115 @@ impl Journal {
         }
         self.save();
         true
+    }
+
+    /// Every tag there is: the predefined ones, then the driver's own in the order they
+    /// were created, then any other found on a trip. Names are unique ignoring case.
+    pub fn tags(&self) -> Vec<String> {
+        let mut out: Vec<String> = PREDEFINED_TAGS.iter().map(|t| t.to_string()).collect();
+        let used = self.data.trips.iter().flat_map(|t| t.tags.iter());
+        for t in self.data.custom_tags.iter().chain(used) {
+            if !out.iter().any(|o| o.to_lowercase() == t.to_lowercase()) {
+                out.push(t.clone());
+            }
+        }
+        out
+    }
+
+    /// The spelling of `name` as a tag: trimmed, inner spaces collapsed, at most
+    /// [`MAX_TAG_CHARS`], and the existing tag's spelling if one matches ignoring case;
+    /// `None` for an empty name.
+    fn tag_name(&self, name: &str) -> Option<String> {
+        let clean: String = name.split_whitespace().collect::<Vec<_>>().join(" ").chars().take(MAX_TAG_CHARS).collect();
+        if clean.is_empty() {
+            return None;
+        }
+        let lower = clean.to_lowercase();
+        Some(self.tags().into_iter().find(|t| t.to_lowercase() == lower).unwrap_or(clean))
+    }
+
+    /// Creates a tag of the driver's own (nothing happens if it exists); returns its
+    /// name as stored, or `None` for an empty name.
+    pub fn add_tag(&mut self, name: &str) -> Option<String> {
+        let tag = self.tag_name(name)?;
+        if !self.tags().contains(&tag) {
+            self.data.custom_tags.push(tag.clone());
+            self.save();
+        }
+        Some(tag)
+    }
+
+    /// Deletes one of the driver's own tags and takes it off every trip; the predefined
+    /// tags stay. Returns false if there is no such tag of the driver's.
+    pub fn delete_tag(&mut self, name: &str) -> bool {
+        if PREDEFINED_TAGS.iter().any(|t| t.eq_ignore_ascii_case(name)) {
+            return false;
+        }
+        let before = self.data.custom_tags.len();
+        self.data.custom_tags.retain(|t| t != name);
+        let mut found = self.data.custom_tags.len() != before;
+        for trip in &mut self.data.trips {
+            let n = trip.tags.len();
+            trip.tags.retain(|t| t != name);
+            found |= trip.tags.len() != n;
+        }
+        if found {
+            self.save();
+        }
+        found
+    }
+
+    /// Puts `tag` on the finished trips that started at `starts` (`on`), or takes it
+    /// off; a new tag becomes one of the driver's own. Returns how many trips changed.
+    pub fn tag_trips(&mut self, starts: &[u64], tag: &str, on: bool) -> usize {
+        let Some(tag) = (if on { self.add_tag(tag) } else { self.tag_name(tag) }) else { return 0 };
+        let mut changed = 0;
+        for trip in self.data.trips.iter_mut().filter(|t| starts.contains(&t.start_ms)) {
+            let has = trip.tags.contains(&tag);
+            if on && !has {
+                trip.tags.push(tag.clone());
+                changed += 1;
+            } else if !on && has {
+                trip.tags.retain(|t| *t != tag);
+                changed += 1;
+            }
+        }
+        if changed > 0 {
+            self.save();
+        }
+        changed
+    }
+
+    /// Files the finished trips that started at `starts` as `kind`, keeping their
+    /// notes. Returns how many there were.
+    pub fn set_trips_kind(&mut self, starts: &[u64], kind: TripKind) -> usize {
+        let mut n = 0;
+        for trip in self.data.trips.iter_mut().filter(|t| starts.contains(&t.start_ms)) {
+            trip.kind = kind;
+            n += 1;
+        }
+        if n > 0 {
+            self.save();
+        }
+        n
+    }
+
+    /// Removes the finished trips that started at `starts`, with their routes and
+    /// series. Returns how many there were.
+    pub fn delete_trips(&mut self, starts: &[u64]) -> usize {
+        let before = self.data.trips.len();
+        self.data.trips.retain(|t| !starts.contains(&t.start_ms));
+        let n = before - self.data.trips.len();
+        if n == 0 {
+            return 0;
+        }
+        for &start in starts {
+            self.memory_tracks.remove(&start);
+            self.memory_samples.remove(&start);
+            self.remove_series(start);
+        }
+        self.save();
+        n
     }
 
     /// Removes a finished trip and its route.
@@ -1598,6 +1725,7 @@ fn summarize(a: &Active) -> Trip {
         end_pos: a.end_pos,
         kind: TripKind::Unset,
         note: String::new(),
+        tags: Vec::new(),
         start_address: None,
         end_address: None,
         stats: TripStats {

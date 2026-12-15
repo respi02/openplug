@@ -2,7 +2,8 @@
 
 use openplug_core::dongle::{state, DataElement};
 use openplug_core::journal::{
-    fill_holes, fuel_and_air, short_term_consumption, speed_factor, CarProfile, Journal, Sample, TrackPoint, SAMPLE_EVERY_MS,
+    fill_holes, fuel_and_air, short_term_consumption, speed_factor, CarProfile, Journal, Sample, TrackPoint, TripKind,
+    PREDEFINED_TAGS, SAMPLE_EVERY_MS,
     TRIP_FINISH_AFTER_MS,
 };
 
@@ -347,9 +348,9 @@ fn trips_can_be_filed_annotated_and_deleted() {
     assert_eq!(trip.start_address.as_deref(), Some("Main St 1, Brno"));
     assert_eq!(trip.end_address.as_deref(), Some("Hill Rd 2, Brno"));
     let csv = j.export_csv();
-    assert!(csv.lines().next().unwrap().ends_with(",type,start_address,end_address,note"));
+    assert!(csv.lines().next().unwrap().ends_with(",type,start_address,end_address,note,tags"));
     assert!(
-        csv.lines().nth(1).unwrap().ends_with(r#",business,"Main St 1, Brno","Hill Rd 2, Brno","Client visit, ""Brno""""#),
+        csv.lines().nth(1).unwrap().ends_with(r#",business,"Main St 1, Brno","Hill Rd 2, Brno","Client visit, ""Brno""","#),
         "{csv}"
     );
     std::fs::remove_file(&path).unwrap();
@@ -676,4 +677,44 @@ fn receipts_between_full_fill_ups_measure_the_consumption() {
     // marked as not filled to the top, the stretch stays open
     j.set_refuel_receipt(second.time_ms, Some(21.0), None, false);
     assert_eq!(j.measured(), None, "no second full fill-up any more");
+}
+
+#[test]
+fn trips_are_tagged_filed_exported_and_deleted_in_bulk() {
+    let mut j = Journal::in_memory();
+    let mut t = 1_000_000;
+    let mut starts = vec![];
+    for _ in 0..3 {
+        j.on_connected(t);
+        drive(&mut j, &mut t, 50.0, 120);
+        j.on_disconnected(t);
+        starts.push(j.tick(t + TRIP_FINISH_AFTER_MS).expect("finished").start_ms);
+        t += TRIP_FINISH_AFTER_MS + 1000;
+    }
+    assert_eq!(j.tags(), PREDEFINED_TAGS.map(String::from));
+
+    // a new tag, typed loosely, becomes the driver's own; a known one keeps its spelling
+    assert_eq!(j.tag_trips(&starts[..2], "  Trip   to Vienna ", true), 2);
+    assert_eq!(j.tag_trips(&starts[1..], "commute", true), 2);
+    assert_eq!(j.trips()[1].tags, ["Trip to Vienna", "Commute"]);
+    assert_eq!(j.tags().last().map(String::as_str), Some("Trip to Vienna"));
+    assert_eq!(j.tag_trips(&starts, "Commute", true), 1, "only the trip without it");
+    assert_eq!(j.tag_trips(&starts[..1], "COMMUTE", false), 1);
+    assert_eq!(j.add_tag("   "), None);
+    assert_eq!(j.add_tag("holiday").as_deref(), Some("Holiday"));
+
+    assert_eq!(j.set_trips_kind(&starts[1..], TripKind::Business), 2);
+    assert_eq!(j.trips()[2].kind, TripKind::Business);
+    let csv = j.export_csv_of(Some(&starts[1..2]));
+    assert_eq!(csv.lines().count(), 2, "{csv}");
+    assert!(csv.lines().nth(1).unwrap().ends_with(",business,,,,Trip to Vienna; Commute"), "{csv}");
+
+    // deleting the driver's tag takes it off the trips; the predefined ones stay
+    assert!(!j.delete_tag("Commute"));
+    assert!(j.delete_tag("Trip to Vienna"));
+    assert!(j.trips().iter().all(|t| !t.tags.iter().any(|g| g == "Trip to Vienna")));
+    assert_eq!(j.tags(), PREDEFINED_TAGS.map(String::from));
+
+    assert_eq!(j.delete_trips(&[starts[0], starts[2], 42]), 2);
+    assert_eq!(j.trips().len(), 1);
 }

@@ -529,12 +529,7 @@ private fun DataSection(onSignals: () -> Unit) {
     LinkRow("All live signals", if (readings.isEmpty()) "" else readings.size.toString(), onClick = onSignals)
     Divider()
     LinkRow("Export trips", if (journal.trips.isEmpty()) "none yet" else "CSV", enabled = journal.trips.isNotEmpty()) {
-        val csv = Session.exportCsv() ?: return@LinkRow
-        val send = Intent(Intent.ACTION_SEND)
-            .setType("text/plain")
-            .putExtra(Intent.EXTRA_SUBJECT, "OpenPlug trips")
-            .putExtra(Intent.EXTRA_TEXT, csv)
-        context.startActivity(Intent.createChooser(send, "Export trips"))
+        shareCsv(context, Session.exportCsv() ?: return@LinkRow)
     }
     Divider()
     val files = remember { Session.recordingsDir(context).listFiles()?.size ?: 0 }

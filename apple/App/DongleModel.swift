@@ -85,6 +85,8 @@ struct JournalSnapshot: Equatable {
     var speedScale = 1.0
     /// The consumption measured from the receipts between fill-ups to the top.
     var measured: MeasuredConsumption?
+    /// Every tag: the predefined ones, the driver's own, any other used on a trip.
+    var tags: [String] = []
 }
 
 /// Shared between the UI and the session thread: lets the user stop a session that
@@ -324,6 +326,41 @@ final class DongleModel: ObservableObject {
         journal = Self.snapshot(trips)
     }
 
+    // MARK: many trips at once
+
+    /// Files the finished trips that started at `starts` as business or private.
+    func setKind(_ starts: [UInt64], _ kind: TripKind) {
+        guard let trips, trips.setTripsKind(starts: starts, kind: kind) > 0 else { return }
+        journal = Self.snapshot(trips)
+    }
+
+    /// Puts a tag on the trips (a new one becomes the driver's own), or takes it off.
+    func tag(_ starts: [UInt64], _ tag: String, on: Bool) {
+        guard let trips else { return }
+        _ = trips.tagTrips(starts: starts, tag: tag, on: on)
+        journal = Self.snapshot(trips)
+    }
+
+    /// Creates a tag of the driver's own without putting it on a trip.
+    func addTag(_ name: String) {
+        guard let trips, trips.addTag(name: name) != nil else { return }
+        journal = Self.snapshot(trips)
+    }
+
+    /// Deletes one of the driver's own tags and takes it off every trip.
+    func deleteTag(_ name: String) {
+        guard let trips, trips.deleteTag(name: name) else { return }
+        journal = Self.snapshot(trips)
+    }
+
+    func deleteTrips(_ starts: [UInt64]) {
+        guard let trips, trips.deleteTrips(starts: starts) > 0 else { return }
+        journal = Self.snapshot(trips)
+    }
+
+    /// The finished trips that started at `starts` as CSV text.
+    func exportCsv(of starts: [UInt64]) -> String? { trips?.exportCsvOf(starts: starts) }
+
     func setCar(_ settings: CarSettings) {
         guard let trips else { return }
         trips.setCarSettings(settings: settings)
@@ -515,7 +552,8 @@ final class DongleModel: ObservableObject {
         JournalSnapshot(active: j.activeTrip(), trips: j.trips(), refuels: j.refuels(), totals: j.totals(),
                         last: j.lastValues(), tripRunning: j.tripRunning(), parked: j.parked(),
                         car: j.carSettings(), fuelFraction: j.fuelFraction(), service: j.serviceDue(nowMs: nowMs()),
-                        speedFactor: j.speedFactor(), speedScale: j.speedScale(), measured: j.measuredConsumption())
+                        speedFactor: j.speedFactor(), speedScale: j.speedScale(), measured: j.measuredConsumption(),
+                        tags: j.tags())
     }
 
     // MARK: the session thread

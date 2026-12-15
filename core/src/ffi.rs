@@ -195,6 +195,7 @@ pub struct TripRecord {
     /// Filed by the driver.
     pub kind: TripKind,
     pub note: String,
+    pub tags: Vec<String>,
     /// Addresses the app looked up for the start and end.
     pub start_address: Option<String>,
     pub end_address: Option<String>,
@@ -349,6 +350,7 @@ impl TripRecord {
             end: t.end_pos.map(GeoPoint::from),
             kind: t.kind,
             note: t.note,
+            tags: t.tags,
             start_address: t.start_address,
             end_address: t.end_address,
             rpm: t.stats.rpm.map(ValueSpan::from),
@@ -598,6 +600,42 @@ impl TripJournal {
         self.inner.lock().unwrap().delete_trip(start_ms)
     }
 
+    /// Every tag: the predefined ones, the driver's own, any other used on a trip.
+    pub fn tags(&self) -> Vec<String> {
+        self.inner.lock().unwrap().tags()
+    }
+
+    /// Creates a tag of the driver's own; returns its stored name (`None` if empty).
+    pub fn add_tag(&self, name: String) -> Option<String> {
+        self.inner.lock().unwrap().add_tag(&name)
+    }
+
+    /// Deletes one of the driver's own tags and takes it off every trip.
+    pub fn delete_tag(&self, name: String) -> bool {
+        self.inner.lock().unwrap().delete_tag(&name)
+    }
+
+    /// Puts a tag on the finished trips that started at `starts`, or takes it off;
+    /// returns how many changed.
+    pub fn tag_trips(&self, starts: Vec<u64>, tag: String, on: bool) -> u32 {
+        self.inner.lock().unwrap().tag_trips(&starts, &tag, on) as u32
+    }
+
+    /// Files the finished trips that started at `starts` as `kind`; returns how many.
+    pub fn set_trips_kind(&self, starts: Vec<u64>, kind: TripKind) -> u32 {
+        self.inner.lock().unwrap().set_trips_kind(&starts, kind) as u32
+    }
+
+    /// Deletes the finished trips that started at `starts`; returns how many.
+    pub fn delete_trips(&self, starts: Vec<u64>) -> u32 {
+        self.inner.lock().unwrap().delete_trips(&starts) as u32
+    }
+
+    /// The finished trips that started at `starts` as CSV text.
+    pub fn export_csv_of(&self, starts: Vec<u64>) -> String {
+        self.inner.lock().unwrap().export_csv_of(Some(&starts))
+    }
+
     pub fn car_settings(&self) -> CarSettings {
         self.inner.lock().unwrap().profile().into()
     }
@@ -623,6 +661,13 @@ impl TripJournal {
     pub fn service_due(&self, now_ms: u64) -> Option<ServiceDue> {
         self.inner.lock().unwrap().service_status(now_ms).map(ServiceDue::from)
     }
+}
+
+/// The tags every journal offers; the driver's own come on top (see
+/// [`TripJournal::tags`]).
+#[uniffi::export]
+pub fn predefined_tags() -> Vec<String> {
+    crate::journal::PREDEFINED_TAGS.iter().map(|t| t.to_string()).collect()
 }
 
 // ---- recording the value stream ----

@@ -66,6 +66,8 @@ data class JournalSnapshot(
     val speedScale: Double = 1.0,
     /** The consumption measured from the receipts between fill-ups to the top. */
     val measured: MeasuredConsumption? = null,
+    /** Every tag: the predefined ones, the driver's own, any other used on a trip. */
+    val tags: List<String> = emptyList(),
 )
 
 /**
@@ -422,6 +424,36 @@ object Session {
     /** The finished trips as CSV text, or null when there is no trip log. */
     fun exportCsv(): String? = trips?.exportCsv()
 
+    // ---- many trips at once ----
+
+    /** Files the finished trips that started at [starts] as business or private. */
+    fun setKind(starts: List<ULong>, kind: TripKind) {
+        if ((trips?.setTripsKind(starts, kind) ?: 0u) > 0u) publishJournal()
+    }
+
+    /** Puts a tag on the trips (a new one becomes the driver's own), or takes it off. */
+    fun tag(starts: List<ULong>, tag: String, on: Boolean) {
+        trips?.tagTrips(starts, tag, on) ?: return
+        publishJournal()
+    }
+
+    /** Creates a tag of the driver's own without putting it on a trip. */
+    fun addTag(name: String) {
+        if (trips?.addTag(name) != null) publishJournal()
+    }
+
+    /** Deletes one of the driver's own tags and takes it off every trip. */
+    fun deleteTag(name: String) {
+        if (trips?.deleteTag(name) == true) publishJournal()
+    }
+
+    fun deleteTrips(starts: List<ULong>) {
+        if ((trips?.deleteTrips(starts) ?: 0u) > 0u) publishJournal()
+    }
+
+    /** The finished trips that started at [starts] as CSV text. */
+    fun exportCsv(starts: List<ULong>): String? = trips?.exportCsvOf(starts)
+
     /** Files a finished trip: business or private, and a note. */
     fun file(trip: TripRecord, kind: TripKind, note: String) {
         if (trips?.setTripDetails(trip.startMs, kind, note) == true) publishJournal()
@@ -500,7 +532,7 @@ object Session {
         _journal.value = JournalSnapshot(
             j.activeTrip(), j.trips(), j.refuels(), j.totals(), j.lastValues(), j.tripRunning(), j.parked(),
             j.carSettings(), j.fuelFraction(), j.serviceDue(now()),
-            j.speedFactor(), j.speedScale(), j.measuredConsumption(),
+            j.speedFactor(), j.speedScale(), j.measuredConsumption(), j.tags(),
         )
         if (_journal.value.trips.size != before) lookUpAddresses()
     }

@@ -15,6 +15,7 @@ struct TripDetail: View {
     @State private var kind: TripKind
     @State private var note: String
     @State private var confirmDelete = false
+    @State private var tagging = false
 
     init(trip: TripRecord) {
         opened = trip
@@ -129,7 +130,23 @@ struct TripDetail: View {
                             .textFieldStyle(.roundedBorder)
                             .padding(.top, 10)
                             .onSubmit(save)
+                        Button { tagging = true } label: {
+                            HStack {
+                                if trip.tags.isEmpty {
+                                    Label("Add tags", systemImage: "tag").font(.subheadline)
+                                } else {
+                                    TagLine(tags: trip.tags)
+                                }
+                                Spacer()
+                                Image(systemName: "chevron.right").font(.footnote.weight(.semibold)).foregroundStyle(Palette.quiet)
+                            }
+                            .contentShape(Rectangle())
+                        }
+                        .buttonStyle(.plain)
+                        .foregroundStyle(Palette.accent)
+                        .padding(.top, 12)
                     }
+                    .sheet(isPresented: $tagging) { TagPicker(starts: [trip.startMs]) }
                     Button("Delete trip", role: .destructive) { confirmDelete = true }
                         .padding(.top, 4)
                         .confirmationDialog("Delete this trip and its route?", isPresented: $confirmDelete,
@@ -199,6 +216,12 @@ private struct SeriesPanel: View {
     let samples: [TripSample]
     @Binding var series: Series
     let trip: TripRecord
+    /// How much of the trip the chart shows, seconds (nil: all of it), and from when.
+    /// Kept when switching quantities, so they can be compared over the same stretch.
+    @State private var visibleSeconds: Double?
+    @State private var scrollX = Date.distantPast
+    /// The zoom and position when the pinch began.
+    @State private var pinchStart: (seconds: Double, from: Date)?
 
     private struct Point: Identifiable {
         let time: Date
@@ -239,7 +262,11 @@ private struct SeriesPanel: View {
             HStack {
                 Caption(series == .consumption ? "Short-term consumption" : series == .engine ? "Engine speed" : series == .temperature ? "Temperatures" : "Speed")
                 Spacer()
-                Caption(caption)
+                if visibleSeconds != nil {
+                    Button("Whole trip", action: resetZoom).font(.footnote.weight(.semibold))
+                } else {
+                    Caption(caption)
+                }
             }
             .padding(.top, 12)
             if points.isEmpty {
@@ -261,6 +288,11 @@ private struct SeriesPanel: View {
                 }
                 .chartForegroundStyleScale(domain: lines, range: colors)
                 .chartXScale(domain: span)
+                .chartScrollableAxes(.horizontal)
+                .chartXVisibleDomain(length: shownSeconds)
+                .chartScrollPosition(x: $scrollX)
+                .gesture(pinch)
+                .onTapGesture(count: 2, perform: resetZoom)
                 .chartLegend(series == .temperature ? .visible : .hidden)
                 .chartYAxis { AxisMarks(position: .leading) }
                 .chartXAxis {
@@ -275,8 +307,48 @@ private struct SeriesPanel: View {
                     Caption("From the air the engine took in over the last kilometre, weighed by how the tank level falls over many trips. The dashed line is the whole trip.")
                         .padding(.top, 8)
                 }
+                if visibleSeconds == nil && totalSeconds > 300 {
+                    Caption("Pinch to zoom in; double-tap for the whole trip.").padding(.top, 6)
+                }
             }
         }
+        .onAppear {
+            if scrollX == .distantPast { scrollX = span.lowerBound }
+            #if DEBUG
+            // `--zoom <seconds>`: that much of the trip from a third of the way in (scripted checks)
+            let args = CommandLine.arguments
+            if let i = args.firstIndex(of: "--zoom"), i + 1 < args.count, let seconds = Double(args[i + 1]) {
+                visibleSeconds = seconds
+                scrollX = span.lowerBound.addingTimeInterval(totalSeconds / 3)
+            }
+            #endif
+        }
+    }
+
+    private var totalSeconds: Double { span.upperBound.timeIntervalSince(span.lowerBound) }
+    private var shownSeconds: Double { min(visibleSeconds ?? totalSeconds, totalSeconds) }
+
+    /// Zooms around the point between the fingers; at least a minute stays in view.
+    private var pinch: some Gesture {
+        MagnifyGesture()
+            .onChanged { v in
+                let start = pinchStart ?? (shownSeconds, scrollX)
+                if pinchStart == nil { pinchStart = start }
+                let total = totalSeconds
+                let seconds = min(max(start.seconds / v.magnification, 60), total)
+                let anchor = start.from.addingTimeInterval(v.startAnchor.x * start.seconds)
+                let latest = span.upperBound.addingTimeInterval(-seconds)
+                var from = anchor.addingTimeInterval(-v.startAnchor.x * seconds)
+                from = min(max(from, span.lowerBound), max(latest, span.lowerBound))
+                visibleSeconds = seconds >= total ? nil : seconds
+                scrollX = from
+            }
+            .onEnded { _ in pinchStart = nil }
+    }
+
+    private func resetZoom() {
+        visibleSeconds = nil
+        scrollX = span.lowerBound
     }
 
     /// The whole trip, so every quantity lines up in time.

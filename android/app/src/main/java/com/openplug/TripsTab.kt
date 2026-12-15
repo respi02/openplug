@@ -3,7 +3,8 @@ package com.openplug
 import android.text.format.DateUtils
 import androidx.activity.compose.BackHandler
 import androidx.compose.foundation.background
-import androidx.compose.foundation.clickable
+import androidx.compose.foundation.ExperimentalFoundationApi
+import androidx.compose.foundation.combinedClickable
 import androidx.compose.foundation.layout.Arrangement
 import androidx.compose.foundation.layout.Box
 import androidx.compose.foundation.layout.Column
@@ -15,7 +16,10 @@ import androidx.compose.foundation.layout.padding
 import androidx.compose.foundation.layout.size
 import androidx.compose.foundation.lazy.LazyColumn
 import androidx.compose.foundation.shape.RoundedCornerShape
+import androidx.compose.material3.AlertDialog
+import androidx.compose.material3.Checkbox
 import androidx.compose.material3.HorizontalDivider
+import androidx.compose.material3.TextButton
 import androidx.compose.material3.Icon
 import androidx.compose.material3.MaterialTheme
 import androidx.compose.material3.SegmentedButton
@@ -26,6 +30,7 @@ import androidx.compose.runtime.Composable
 import androidx.compose.runtime.getValue
 import androidx.compose.runtime.mutableIntStateOf
 import androidx.compose.runtime.mutableStateOf
+import androidx.compose.runtime.remember
 import androidx.compose.runtime.saveable.rememberSaveable
 import androidx.compose.runtime.setValue
 import androidx.compose.ui.Alignment
@@ -66,6 +71,12 @@ fun TripsTab() {
     val problem by Session.journalProblem.collectAsStateWithLifecycle()
     var period by rememberSaveable { mutableIntStateOf(1) }
     var openTrip by rememberSaveable { mutableStateOf<Long?>(null) } // start time of the trip shown in detail
+    var filter by remember { mutableStateOf<TripFilter>(TripFilter.All) }
+    // picking trips for the actions in the selection bar
+    var selecting by rememberSaveable { mutableStateOf(false) }
+    var selected by remember { mutableStateOf(setOf<ULong>()) }
+    var confirmDelete by remember { mutableStateOf(false) }
+    var tagging by remember { mutableStateOf(false) }
 
     openTrip?.let { start ->
         val trip = journal.active?.takeIf { it.startMs.toLong() == start }
@@ -89,20 +100,51 @@ fun TripsTab() {
         today.year.toString(),
     )
 
-    val trips = journal.trips.filter { !dayOf(it.startMs.toLong()).isBefore(from) }
+    val inPeriod = journal.trips.filter { !dayOf(it.startMs.toLong()).isBefore(from) }
+    val trips = inPeriod.filter(filter::matches)
+    val filtered = filter != TripFilter.All
     val entries: List<Entry> = buildList {
-        journal.active?.let { add(Entry.TripEntry(it, running = true)) }
+        if (!filtered) journal.active?.let { add(Entry.TripEntry(it, running = true)) }
         trips.forEach { add(Entry.TripEntry(it, running = false)) }
-        journal.refuels.filter { !dayOf(it.timeMs.toLong()).isBefore(from) }.forEach { add(Entry.RefuelEntry(it)) }
+        if (!filtered) journal.refuels.filter { !dayOf(it.timeMs.toLong()).isBefore(from) }.forEach { add(Entry.RefuelEntry(it)) }
     }.sortedByDescending { it.timeMs }
     val days = entries.groupBy { dayOf(it.timeMs) }.toList()
+    val usedTags = journal.tags.filter { tag -> inPeriod.any { tag in it.tags } }
+    val hasUnfiled = inPeriod.any { it.kind == TripKind.UNSET }
 
+    if (selecting) BackHandler { selecting = false; selected = emptySet() }
+    if (tagging) TagDialog(selected.toList(), onDone = { tagging = false })
+    if (confirmDelete) {
+        AlertDialog(
+            onDismissRequest = { confirmDelete = false },
+            title = { Text(if (selected.size == 1) "Delete this trip?" else "Delete ${selected.size} trips?") },
+            text = { Text("The trips and their routes are removed from the log.") },
+            confirmButton = {
+                TextButton(onClick = {
+                    confirmDelete = false
+                    Session.deleteTrips(selected.toList())
+                    selected = emptySet()
+                }) { Text("Delete", color = MaterialTheme.colorScheme.error) }
+            },
+            dismissButton = { TextButton(onClick = { confirmDelete = false }) { Text("Cancel") } },
+        )
+    }
+
+    Box(Modifier.fillMaxSize()) {
     LazyColumn(
         Modifier.fillMaxSize(),
-        contentPadding = PaddingValues(horizontal = 20.dp, vertical = 16.dp),
+        contentPadding = PaddingValues(start = 20.dp, end = 20.dp, top = 16.dp, bottom = if (selecting) 96.dp else 16.dp),
         verticalArrangement = Arrangement.spacedBy(14.dp),
     ) {
-        item { ScreenTitle("Trips") }
+        item {
+            Row(verticalAlignment = Alignment.CenterVertically) {
+                ScreenTitle("Trips")
+                Box(Modifier.weight(1f))
+                if (journal.trips.isNotEmpty()) {
+                    TextButton(onClick = { selecting = !selecting; selected = emptySet() }) { Text(if (selecting) "Done" else "Select") }
+                }
+            }
+        }
         problem?.let {
             item { Text("Trips are not being recorded: $it", color = MaterialTheme.colorScheme.error) }
         }
@@ -111,14 +153,34 @@ fun TripsTab() {
                 periods.forEachIndexed { i, label ->
                     SegmentedButton(
                         selected = period == i,
-                        onClick = { period = i },
+                        onClick = { period = i; selected = emptySet() },
                         shape = SegmentedButtonDefaults.itemShape(i, periods.size),
                         icon = {},
                     ) { Text(label) }
                 }
             }
         }
-        item { Summary(trips) }
+        if (usedTags.isNotEmpty() || hasUnfiled) {
+            item { FilterChips(filter, { filter = it; selected = emptySet() }, usedTags, hasUnfiled) }
+        }
+        if (selecting) {
+            item {
+                val visible = trips.map { it.startMs }.toSet()
+                val all = visible.isNotEmpty() && selected.containsAll(visible)
+                Row(verticalAlignment = Alignment.CenterVertically) {
+                    Text(
+                        if (selected.isEmpty()) "Tap trips to select them" else "${selected.size} selected",
+                        Modifier.weight(1f),
+                        fontWeight = FontWeight.SemiBold,
+                    )
+                    TextButton(onClick = { selected = if (all) selected - visible else selected + visible }) {
+                        Text(if (all) "Deselect all" else "Select all")
+                    }
+                }
+            }
+        } else {
+            item { Summary(trips) }
+        }
         if (entries.isEmpty()) {
             item {
                 Text(
@@ -135,8 +197,26 @@ fun TripsTab() {
                         rows.forEachIndexed { i, entry ->
                             if (i > 0) HorizontalDivider(Modifier.padding(vertical = 12.dp), color = MaterialTheme.colorScheme.outlineVariant)
                             when (entry) {
-                                is Entry.TripEntry -> TripRow(entry.trip, entry.running) {
-                                    openTrip = entry.trip.startMs.toLong()
+                                is Entry.TripEntry -> {
+                                    val start = entry.trip.startMs
+                                    TripRow(
+                                        entry.trip, entry.running,
+                                        selected = if (selecting && !entry.running) start in selected else null,
+                                        onOpen = {
+                                            when {
+                                                !selecting -> openTrip = start.toLong()
+                                                entry.running -> {}
+                                                start in selected -> selected = selected - start
+                                                else -> selected = selected + start
+                                            }
+                                        },
+                                        onLongPress = {
+                                            if (!entry.running) {
+                                                selecting = true
+                                                selected = selected + start
+                                            }
+                                        },
+                                    )
                                 }
                                 is Entry.RefuelEntry -> RefuelRow(entry.refuel)
                             }
@@ -145,6 +225,13 @@ fun TripsTab() {
                 }
             }
         }
+    }
+    if (selecting) {
+        SelectionBar(
+            selected.toList(), onTags = { tagging = true }, onDelete = { confirmDelete = true },
+            Modifier.align(Alignment.BottomCenter),
+        )
+    }
     }
 }
 
@@ -203,9 +290,12 @@ private fun Stat(value: String, label: String, modifier: Modifier) {
 @Composable
 private fun time(ms: ULong): String = DateUtils.formatDateTime(LocalContext.current, ms.toLong(), DateUtils.FORMAT_SHOW_TIME)
 
+/** A trip in the log; [selected] is set while picking trips (null when it cannot be picked). */
+@OptIn(ExperimentalFoundationApi::class)
 @Composable
-private fun TripRow(trip: TripRecord, running: Boolean, onOpen: () -> Unit) {
-    Row(Modifier.clickable(onClick = onOpen), verticalAlignment = Alignment.CenterVertically) {
+private fun TripRow(trip: TripRecord, running: Boolean, selected: Boolean?, onOpen: () -> Unit, onLongPress: () -> Unit) {
+    Row(Modifier.combinedClickable(onClick = onOpen, onLongClick = onLongPress), verticalAlignment = Alignment.CenterVertically) {
+        if (selected != null) Checkbox(checked = selected, onCheckedChange = { onOpen() })
         Column(Modifier.weight(1f)) {
             Row(verticalAlignment = Alignment.CenterVertically) {
                 Text(
@@ -234,6 +324,7 @@ private fun TripRow(trip: TripRecord, running: Boolean, onOpen: () -> Unit) {
                     maxLines = 2,
                 )
             }
+            if (trip.tags.isNotEmpty()) TagLine(trip.tags)
         }
         Text(km(trip.distanceKm), style = MaterialTheme.typography.titleLarge, fontWeight = FontWeight.SemiBold)
     }

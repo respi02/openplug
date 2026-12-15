@@ -1,5 +1,14 @@
 package com.openplug
 
+import androidx.compose.foundation.gestures.awaitEachGesture
+import androidx.compose.foundation.gestures.awaitFirstDown
+import androidx.compose.foundation.gestures.calculateCentroid
+import androidx.compose.foundation.gestures.calculatePan
+import androidx.compose.foundation.gestures.calculateZoom
+import androidx.compose.foundation.gestures.detectTapGestures
+import androidx.compose.ui.draw.clipToBounds
+import androidx.compose.ui.input.pointer.pointerInput
+import kotlin.math.abs
 import android.annotation.SuppressLint
 import android.content.Context
 import android.content.Intent
@@ -185,6 +194,8 @@ fun TripDetail(trip: TripRecord, onBack: () -> Unit, backLabel: String = "Trips"
 private fun Logbook(trip: TripRecord, onDeleted: () -> Unit) {
     var note by rememberSaveable(trip.startMs) { mutableStateOf(trip.note) }
     var confirm by rememberSaveable { mutableStateOf(false) }
+    var tagging by rememberSaveable { mutableStateOf(false) }
+    if (tagging) TagDialog(listOf(trip.startMs), onDone = { tagging = false })
     val current by rememberUpdatedState(trip)
     val typed by rememberUpdatedState(note)
     fun saveNote() {
@@ -214,6 +225,9 @@ private fun Logbook(trip: TripRecord, onDeleted: () -> Unit) {
             keyboardActions = KeyboardActions(onDone = { saveNote() }),
             modifier = Modifier.fillMaxWidth().padding(top = 10.dp),
         )
+        TextButton(onClick = { tagging = true }, contentPadding = PaddingValues(0.dp), modifier = Modifier.padding(top = 4.dp)) {
+            if (trip.tags.isEmpty()) Text("Add tags") else TagLine(trip.tags)
+        }
     }
     TextButton(onClick = { confirm = true }, contentPadding = PaddingValues(0.dp)) {
         Text("Delete trip", color = MaterialTheme.colorScheme.error)
@@ -254,6 +268,8 @@ private fun SeriesPanel(samples: List<TripSample>, trip: TripRecord) {
     val context = LocalContext.current
     val colors = MaterialTheme.colorScheme
     var series by rememberSaveable { mutableStateOf(Series.SPEED) }
+    // the stretch of the trip in view (ms), null for all of it; kept when switching quantities
+    var window by remember { mutableStateOf<Pair<Long, Long>?>(null) }
     fun line(name: String, color: androidx.compose.ui.graphics.Color, v: (TripSample) -> Float?) =
         Line(name, color, samples.mapNotNull { s -> v(s)?.let { s.timeMs.toLong() to it } })
     val lines = when (series) {
@@ -285,9 +301,13 @@ private fun SeriesPanel(samples: List<TripSample>, trip: TripRecord) {
                 ) { Text(s.label, maxLines = 1) }
             }
         }
-        Row(Modifier.padding(top = 12.dp)) {
+        Row(Modifier.padding(top = 12.dp), verticalAlignment = androidx.compose.ui.Alignment.CenterVertically) {
             Caption(series.title, Modifier.weight(1f))
-            Caption(caption)
+            if (window != null) {
+                TextButton(onClick = { window = null }, contentPadding = PaddingValues(0.dp)) { Text("Whole trip") }
+            } else {
+                Caption(caption)
+            }
         }
         if (lines.isEmpty()) {
             Text(
@@ -299,11 +319,19 @@ private fun SeriesPanel(samples: List<TripSample>, trip: TripRecord) {
         } else {
             val t0 = samples.first().timeMs.toLong()
             val t1 = samples.last().timeMs.toLong()
+            val (v0, v1) = window ?: (t0 to t1)
             val guide = trip.consumptionLPer100km?.takeIf { series == Series.CONSUMPTION }?.toFloat()
-            LineChart(lines, t0, t1, guide, Modifier.fillMaxWidth().height(130.dp).padding(top = 10.dp))
+            LineChart(
+                lines, v0, v1, guide,
+                Modifier.fillMaxWidth().height(130.dp).padding(top = 10.dp)
+                    .zoomable(t0, t1, window ?: (t0 to t1)) { window = it },
+            )
             Row(Modifier.padding(top = 4.dp)) {
-                Caption(time(t0), Modifier.weight(1f))
-                Caption(time(t1))
+                Caption(time(v0), Modifier.weight(1f))
+                Caption(time(v1))
+            }
+            if (window == null && t1 - t0 > 300_000) {
+                Caption("Pinch to zoom in; double-tap for the whole trip.", Modifier.padding(top = 6.dp))
             }
             if (series == Series.TEMPERATURE) {
                 Row(Modifier.padding(top = 6.dp), horizontalArrangement = Arrangement.spacedBy(14.dp)) {
@@ -327,6 +355,48 @@ private fun SeriesPanel(samples: List<TripSample>, trip: TripRecord) {
     }
 }
 
+/**
+ * Pinch (two fingers) zooms the time axis around the fingers, one finger pans a zoomed
+ * chart sideways, a double tap shows the whole trip again; at least a minute stays in
+ * view. A vertical drag is left to the screen, so it still scrolls.
+ */
+@Composable
+private fun Modifier.zoomable(t0: Long, t1: Long, shown: Pair<Long, Long>, onWindow: (Pair<Long, Long>?) -> Unit): Modifier {
+    val latest by rememberUpdatedState(shown)
+    val total = (t1 - t0).coerceAtLeast(1)
+    return this
+        .pointerInput(t0, t1) { detectTapGestures(onDoubleTap = { onWindow(null) }) }
+        .pointerInput(t0, t1) {
+            awaitEachGesture {
+                awaitFirstDown(requireUnconsumed = false)
+                // the stretch in view, followed through this gesture's events
+                var current = latest
+                fun apply(anchor: Float, zoom: Float, panFraction: Float) {
+                    val (v0, v1) = current
+                    val length = (v1 - v0).coerceAtLeast(1)
+                    val newLength = (length / zoom).toLong().coerceIn(minOf(60_000L, total), total)
+                    val at = v0 + (anchor * length).toLong()
+                    val start = (at - (anchor * newLength).toLong() - (panFraction * newLength).toLong()).coerceIn(t0, t1 - newLength)
+                    current = start to start + newLength
+                    onWindow(if (newLength >= total) null else current)
+                }
+                do {
+                    val event = awaitPointerEvent()
+                    val fingers = event.changes.count { it.pressed }
+                    val pan = event.calculatePan()
+                    val zoomed = current.second - current.first < total
+                    if (fingers >= 2) {
+                        apply(event.calculateCentroid(useCurrent = true).x / size.width, event.calculateZoom(), pan.x / size.width)
+                        event.changes.forEach { it.consume() }
+                    } else if (zoomed && abs(pan.x) > abs(pan.y)) {
+                        apply(0.5f, 1f, pan.x / size.width)
+                        event.changes.forEach { it.consume() }
+                    }
+                } while (event.changes.any { it.pressed })
+            }
+        }
+}
+
 /** Lines over time, with the lowest and highest value at the left edge. */
 @Composable
 private fun LineChart(lines: List<Line>, t0: Long, t1: Long, guide: Float?, modifier: Modifier) {
@@ -340,7 +410,7 @@ private fun LineChart(lines: List<Line>, t0: Long, t1: Long, guide: Float?, modi
             Text(number(high.toDouble(), 0), style = MaterialTheme.typography.labelSmall, color = quiet)
             Text(number(low.toDouble(), 0), style = MaterialTheme.typography.labelSmall, color = quiet)
         }
-        Canvas(Modifier.weight(1f).fillMaxHeight()) {
+        Canvas(Modifier.weight(1f).fillMaxHeight().clipToBounds()) {
             val span = (t1 - t0).coerceAtLeast(1)
             fun x(t: Long) = (t - t0).toFloat() / span * size.width
             fun y(v: Float) = size.height - (v - low) / (high - low) * (size.height - 4.dp.toPx())
